@@ -100,7 +100,57 @@ class Fixtures:
                             ['角色4', '角色2'], activity)
 
 
+import window_targets  # noqa: E402 — module handle for patching internals
+
+
 class SelectionTests(Fixtures, unittest.TestCase):
+    def test_jianhui_same_room_layout_drops_runtime_identity_matching(self):
+        # Same-room team: every client renders the same room title, so the
+        # identity text is NOT unique — selection must switch to fixed rects
+        # (the runner's first-frame misaligned guard covers drift instead of
+        # an impossible identity lookup).
+        for win in self.pc1['windows']:
+            win['items'] = [dict(text='剑霜九洲的房间', score=.9)]
+        self.paths[0].write_text(json.dumps(self.pc1))
+        cfg = build_config(self.template, self.paths, ['pc1:4', 'pc2:2'],
+                           ['剑霜九洲的房间', '角色2'], 'jianhui')
+        self.assertFalse(cfg['window_selection'])
+        self.assertEqual(cfg['windows'][0]['room_keyword'], '剑霜九洲')
+
+    def test_jianhui_unique_identities_keep_window_selection(self):
+        for data in (self.pc1, self.pc2):
+            for win in data['windows']:
+                win['items'] = [dict(text='角色'+win['id'], score=.9)]
+        for path, data in zip(self.paths, (self.pc1, self.pc2)):
+            path.write_text(json.dumps(data))
+        cfg = self.config('jianhui')
+        self.assertTrue(cfg['window_selection'])
+
+    def test_ready_slot_calibration_from_button_anchors(self):
+        # Three 准备 buttons evenly spaced mid-window: BOTH extensions stay
+        # inside the window, so the in-window check cannot pick a side. The
+        # un-ready member's NAME shows on their card and arbitrates.
+        buttons = [dict(text='准备', score=1.0, x=c-.02, y=.72, w=.04, h=.03)
+                   for c in (.30, .48, .66)]
+        names = [dict(text='傲断苍穹', score=.9, x=n-.036, y=.66, w=.072, h=.03)
+                 for n in (.12, .30, .48, .66)]
+        with patch('window_targets.region_ocr', side_effect=lambda img, box, scale=2: buttons+names):
+            slots = window_targets._measure_ready_slots(Image.new('RGB', (648, 491)))
+        centers = [round(s[0]+.09, 3) for s in slots]
+        self.assertEqual(len(centers), 4)
+        self.assertAlmostEqual(centers[0], .12, delta=.01)   # extrapolated side
+        self.assertAlmostEqual(centers[1], .30, delta=.01)
+        self.assertAlmostEqual(centers[2], .48, delta=.01)
+        self.assertAlmostEqual(centers[3], .66, delta=.01)
+
+    def test_ready_slot_calibration_bails_on_ambiguous_side(self):
+        # Same centered buttons, no name labels to arbitrate: both extensions
+        # fit equally well — give up (template slots stand).
+        buttons = [dict(text='准备', score=1.0, x=c-.02, y=.72, w=.04, h=.03)
+                   for c in (.30, .48, .66)]
+        with patch('window_targets.region_ocr', return_value=buttons):
+            self.assertIsNone(window_targets._measure_ready_slots(Image.new('RGB', (648, 491))))
+
     def test_cross_device_leaders_preserve_plans_and_resolutions(self):
         cfg = self.config()
         self.assertEqual([w['device'] for w in cfg['windows']], ['pc1', 'pc2'])
@@ -248,7 +298,7 @@ class SelectionTests(Fixtures, unittest.TestCase):
         image = frame(self.pc1)
         rects = [w['rect'] for w in self.pc1['windows']]
         detector = lambda *a: (rects, [])
-        with patch('window_targets.layout_detector', return_value=detector):
+        with patch('window_targets.layout_module', return_value=SimpleNamespace(detect_windows=detector)):
             with patch('window_targets.region_ocr', return_value=[]):
                 with self.assertRaisesRegex(ValueError, 'No visible game windows'):
                     discover_windows(image, 'pc1')
@@ -259,7 +309,8 @@ class SelectionTests(Fixtures, unittest.TestCase):
                 self.assertEqual(len(result['windows']), 4)
 
     def test_discovery_rejects_clipped_or_non_game_geometry(self):
-        with patch('window_targets.layout_detector', return_value=lambda *a: ([[0, 0, 640, 300]], [])):
+        detector = lambda *a: ([[0, 0, 640, 300]], [])
+        with patch('window_targets.layout_module', return_value=SimpleNamespace(detect_windows=detector)):
             with self.assertRaisesRegex(ValueError, 'No visible game windows'):
                 discover_windows(frame(self.pc1), 'pc1')
 
@@ -546,6 +597,12 @@ class PreflightTests(Fixtures, unittest.IsolatedAsyncioTestCase):
     async def test_all_five_runners_selected_startup_and_stop_without_inputs(self):
         root = Path(__file__).resolve().parents[3]
         self.pc1['device'], self.pc2['device'] = 'mocka', 'mockb'
+        for data in (self.pc1, self.pc2):
+            # Faithful scan output: every window carries its identity-band
+            # OCR items (save_candidates writes them; jianhui selection reads
+            # them to detect same-room duplicates).
+            for win in data['windows']:
+                win['items'] = [dict(text='角色'+win['id'], score=.9)]
         for path, data in zip(self.paths, (self.pc1, self.pc2)):
             path.write_text(json.dumps(data))
         spec = self.root/'mock-spec.json'

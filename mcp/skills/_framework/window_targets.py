@@ -296,6 +296,126 @@ def ensure_selectable(window, inventory, occlusion_aware):
     return strips
 
 
+def _jianhui_same_room(windows, inventories):
+    """True when a jianhui identity is NOT unique on its device — the whole
+    team's five clients render the same room (title, five member cards, owner
+    mark) in every window, so runtime identity matching cannot pick one and
+    startup would abort with 'matched N windows'. Such layouts must run with
+    fixed rects + the runner's first-frame misaligned guard instead.
+
+    Uses the identity-band OCR text already stored per window by scan; no
+    extra screenshots or OCR passes."""
+    for win in windows:
+        inventory = inventories[win['device']]
+        matches = sum(1 for other in inventory['windows']
+                      if identity_matches(other.get('items') or [], win['identity_text']))
+        if matches != 1:
+            return True
+    return False
+
+
+def _calibrate_jianhui_window(win, inventory_dir, candidate):
+    """Auto-measure ready_slots for one owner window from the scan crop.
+
+    Anchor on the green member 准备 buttons themselves (OCR-stable even when
+    member names misread): fit the four evenly spaced card positions through
+    the observed button centers and extrapolate the one un-ready member
+    linearly. Bands stay at their defaults — the proven live configs ran
+    without per-window bands. A partial read (fewer than three buttons, no
+    consistent spacing) fills nothing: the template slots stand and the
+    runner's first-frame misaligned guard reports a bad layout instead of
+    clicking wrong positions."""
+    path = inventory_dir/(candidate.get('image') or '')
+    if not path.is_file():
+        return
+    try:
+        with Image.open(path) as original:
+            crop = original.convert('RGB')
+        slots = _measure_ready_slots(crop)
+    except Exception:  # noqa: BLE001 — calibration is best-effort; selection must not fail
+        return
+    if slots:
+        win['ready_slots'] = slots
+
+
+def _measure_ready_slots(crop):
+    """Four member-card rects from OCR'd 准备 buttons; None when unreadable.
+
+    OCR variants of 准备 (准甾/准舀/准备。) all carry a 准-family glyph; the
+    owner card never shows one (the owner starts the match instead of
+    reading up), so every hit is a member. The buttons are small text —
+    a 2x-zoom pass over the lower half finds them far more reliably than a
+    1x full-crop OCR. Cards sit roughly evenly spaced on a shallow arc:
+    fit x on an even grid (closed-form, over the few possible index
+    assignments) and y on a least-squares line, then predict the un-ready
+    member's slot."""
+    hits = [it for it in region_ocr(crop, [0, .55, 1, .35], 2)
+            if it['score'] >= .3 and re.search(r'[准甾舀]', it['text'])]
+    if len(hits) < 3:
+        return None
+    centers = sorted((it['x']+it['w']/2, it['y']+it['h']/2) for it in hits)
+    # Keep the longest run with card-like spacing; OCR noise (a stray
+    # '备'-glyph read between two buttons) breaks the run and is dropped.
+    runs, run = [], [centers[0]]
+    for prev, cur in zip(centers, centers[1:]):
+        if .12 <= cur[0]-prev[0] <= .26:
+            run.append(cur)
+        else:
+            runs.append(run)
+            run = [cur]
+    runs.append(run)
+    run = max(runs, key=len)
+    if len(run) < 3:
+        return None
+    xs = [c[0] for c in run]
+    # Which grid indices (0..3) the observed centers occupy: with n observed
+    # there are few distinct assignments; for each, least squares gives the
+    # grid (x = a + i*g) directly. Evenly spaced observations fit several
+    # assignments equally well (the un-ready member could extend either
+    # side), so collect every plausible grid and disambiguate below.
+    n = len(xs)
+    grids = []
+    for offset in range(4-n+1):
+        indices = tuple(range(offset, offset+n))
+        mi = sum(indices)/n
+        mx = sum(xs)/n
+        sii = sum((i-mi)**2 for i in indices) or 1e-9
+        sxi = sum((x-mx)*(i-mi) for x, i in zip(xs, indices))
+        g = sxi/sii
+        a = mx-g*mi
+        residual = sum(abs(x-(a+i*g)) for x, i in zip(xs, indices))
+        if (.12 <= g <= .26
+                and all(abs(x-(a+i*g)) <= .035 for x, i in zip(xs, indices))
+                and -.02 <= a and a+3*g <= .99):
+            grids.append((residual, a, g, indices))
+    if not grids:
+        return None
+    if len(grids) > 1:
+        # The un-ready member's NAME still shows on their card (only the
+        # green button is missing). A member-name label beside the predicted
+        # empty slot picks the right extension; unsupported or ambiguous
+        # sides give up (template slots + the runner's misaligned guard).
+        names = [it['x']+it['w']/2 for it in region_ocr(crop, [0, .55, 1, .30], 2)
+                 if it['score'] >= .3 and 2 <= len(re.sub(r'[^一-鿿]', '', it['text'])) <= 5
+                 and not re.search(r'[准甾舀房主]', it['text'])]
+        def supported(a, g, indices):
+            empty = [a+i*g for i in range(4) if i not in indices]
+            return all(any(abs(nx-ex) <= .09 for nx in names) for ex in empty)
+        candidates = [gr for gr in grids if supported(gr[1], gr[2], gr[3])]
+        if len(candidates) != 1:
+            return None
+        grids = candidates
+    _, a, g, indices = grids[0]
+    grid_x = [a+i*g for i in range(4)]
+    # y follows the shallow arc: least-squares line over observed centers.
+    my = sum(c[1] for c in run)/n
+    sxx = sum((x-mx)**2 for x in xs) or 1e-9
+    slope = sum((x-mx)*(c[1]-my) for x, c in zip(xs, run))/sxx
+    grid_y = [my+slope*(x-mx) for x in grid_x]
+    return [[round(max(0, min(x-.09, 1-.18)), 3), round(max(0, y-.02), 3), .18, .13]
+            for x, y in zip(grid_x, grid_y)]
+
+
 def build_config(template, inventory_paths, targets, identities, activity):
     if activity not in ACTIVITIES:
         raise ValueError('Unknown activity')
@@ -311,12 +431,14 @@ def build_config(template, inventory_paths, targets, identities, activity):
             or activity != 'mijing' and any(not identity.strip() for identity in identities)):
         raise ValueError('Provide one visible account/room identity per target')
     inventories = {}
+    inventory_dirs = {}
     for path in inventory_paths:
         inventory = read_inventory(path)
         device = inventory['device']
         if device in inventories:
             raise ValueError('Duplicate inventory device: '+device)
         inventories[device] = inventory
+        inventory_dirs[device] = Path(path).resolve().parent
     cfg = copy.deepcopy(template)
     defaults = cfg.get('windows', [])
     windows = []
@@ -342,10 +464,13 @@ def build_config(template, inventory_paths, targets, identities, activity):
                    role='account' if activity == 'mijing' else 'leader')
         if activity == 'jianhui':
             win['room_keyword'] = re.sub(r'的房间$', '', identity.strip())
+            _calibrate_jianhui_window(win, inventory_dirs[device], candidate)
         windows.append(win)
     cfg.update(windows=windows, calibrated=True,
                native_resolution=windows[0]['native_resolution'],
-               window_selection=True,
+               window_selection=(False if activity == 'jianhui'
+                                 and _jianhui_same_room(windows, inventories)
+                                 else True),
                target_activity=activity)
     cfg.setdefault('device', windows[0]['device'])
     if activity == 'jianhui':
@@ -623,14 +748,15 @@ def _write_discovery_reports(evidence, reports):
 
 
 @lru_cache(maxsize=1)
-def layout_detector():
-    # Reuse the existing screenshot-only jianhui layout tool without changing
-    # its calibration path or importing activity code into the runtime loop.
+def layout_module():
+    # Load the existing screenshot-only jianhui layout tool once without
+    # changing its calibration path or importing activity code into the
+    # runtime loop. Callers pull detect_windows / measure_room off it.
     path = Path(__file__).resolve().parents[1]/'rustdesk-jianhui/scripts/auto_layout.py'
     spec = importlib.util.spec_from_file_location('mhxy_auto_layout', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.detect_windows
+    return module
 
 
 def discover_windows(image, device):
@@ -640,7 +766,7 @@ def discover_windows(image, device):
         # fall back to the OCR-driven legacy detectors.
         measured = None
         try:
-            rects, items = layout_detector()(image, image.width, image.height, 1)
+            rects, items = layout_module().detect_windows(image, image.width, image.height, 1)
         except SystemExit as error:
             # Title anchors are large glyphs: try the full-screen pass at 1x
             # first (a quarter of the 2x pixel count); 2x is the fallback for

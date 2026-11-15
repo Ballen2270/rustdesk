@@ -561,10 +561,25 @@ class Device:
                     "its bridge — start it there (or fix host) and retry"
                 )
             if not self.bridge_bin.exists():
-                raise RuntimeError(
-                    f"[{self.cfg.name}] bridge binary does not exist: {self.bridge_bin}. "
-                    "Build it first: cargo build --release --bin bridge"
-                )
+                # A configured absolute path can vanish (tmp cleanup wipes
+                # /private/tmp bundles every few days). The repo build output
+                # is the stable fallback — adopt it instead of failing, so a
+                # wiped bundle needs neither a devices.toml edit nor an MCP
+                # reconnect to heal.
+                fallback = REPO_ROOT / "target" / "release" / "bridge"
+                if fallback != self.bridge_bin and fallback.exists():
+                    print(
+                        f"[rustdesk-mcp] [{self.cfg.name}] bridge binary missing at "
+                        f"{self.bridge_bin}; falling back to {fallback}",
+                        file=sys.stderr,
+                    )
+                    self.bridge_bin = fallback
+                else:
+                    raise RuntimeError(
+                        f"[{self.cfg.name}] bridge binary does not exist: {self.bridge_bin}. "
+                        "Build it first: cargo build --release --bin bridge "
+                        "(or run mcp/tools/deploy_bridge.sh to fetch the CI build)"
+                    )
             if not self.cfg.config.exists():
                 raise RuntimeError(f"[{self.cfg.name}] device config not found: {self.cfg.config}")
             # Never let the child inherit stdio — these pipes ARE the MCP transport.

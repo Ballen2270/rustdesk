@@ -21,10 +21,26 @@ bridge.toml.example         单台设备连接配置模板
 mkdir -p mcp/devices
 cp mcp/devices.toml.example mcp/devices.toml
 cp bridge.toml.example mcp/devices/<name>.toml   # 每台一份
+mcp/tools/deploy_bridge.sh                       # 部署 bridge 二进制（见下）
 ```
 
 注意：`devices.toml` 里每个 `[[device]]` 的 `config` 文件都必须存在，
 没配好的设备先把那一整块删掉，否则 MCP server 启动即报错。
+
+### bridge 二进制
+
+`devices.toml` 的 `bridge_bin` 指向 bridge 可执行文件。**不要指向
+`/private/tmp` 下的路径**（系统几天一清，清掉后整个 fleet 起不来）——
+推荐直接用仓库构建产物 `target/release/bridge`。一条命令部署：
+
+```sh
+mcp/tools/deploy_bridge.sh            # 已有则跳过；否则 gh 拉 CI 构建，再退本地 cargo
+mcp/tools/deploy_bridge.sh --force    # 强制重新获取
+```
+
+兜底：配置路径的二进制消失时，fleet 会自动改用 `target/release/bridge`
+（控制台打 fallback 日志），无需改配置或重连 MCP。bridge 二进制没有
+`--version/--help` 参数——直接运行会按默认配置真连一次，别试。
 
 ## 添加一台新设备
 

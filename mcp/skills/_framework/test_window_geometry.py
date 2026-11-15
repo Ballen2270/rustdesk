@@ -4,6 +4,8 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
+from types import SimpleNamespace
+
 from window_geometry import measure_band_windows, measure_title_windows, measure_windows
 from window_targets import discover_windows
 
@@ -105,13 +107,13 @@ class GeometryTests(unittest.TestCase):
         detector = lambda *args: ([[10, 40, 620, 180]], titles[:4])
         game = [dict(text=t, score=1., x=.2+i*.1, y=.04, w=.06, h=.04)
                 for i, t in enumerate(('指引', '排行'))]
-        with patch('window_targets.layout_detector', return_value=detector):
+        with patch('window_targets.layout_module', return_value=SimpleNamespace(detect_windows=detector)):
             with patch('window_targets.region_ocr', side_effect=[titles]+[game]*5):
                 inventory = discover_windows(image, 'pc1')
                 self.assertEqual([w['rect'] for w in inventory['windows']],
                                  sorted(expected, key=lambda r: (r[1], r[0])))
-            with patch('window_targets.layout_detector',
-                       return_value=lambda *a: ([[10, 40, 620, 180]], [])):
+            with patch('window_targets.layout_module',
+                       return_value=SimpleNamespace(detect_windows=lambda *a: ([[10, 40, 620, 180]], []))):
                 with patch('window_targets.region_ocr', return_value=[]):
                     with self.assertRaisesRegex(ValueError, 'No visible game windows'):
                         discover_windows(image, 'pc1')
@@ -121,7 +123,7 @@ class GeometryTests(unittest.TestCase):
         game = [dict(text=t, score=1., x=.2+i*.1, y=.04, w=.06, h=.04)
                 for i, t in enumerate(('活动', '排行'))]
         detector = lambda *args: ([[10, 40, 620, 180]], titles)
-        with patch('window_targets.layout_detector', return_value=detector):
+        with patch('window_targets.layout_module', return_value=SimpleNamespace(detect_windows=detector)):
             with patch('window_targets.region_ocr', side_effect=[titles[:4]]+[game]*5):
                 self.assertEqual(len(discover_windows(image, 'pc1')['windows']), 5)
 
@@ -132,7 +134,7 @@ class GeometryTests(unittest.TestCase):
         def detector(*args):
             raise SystemExit('windows overlap')
 
-        with patch('window_targets.layout_detector', return_value=detector):
+        with patch('window_targets.layout_module', return_value=SimpleNamespace(detect_windows=detector)):
             with patch('window_targets.region_ocr', side_effect=[titles]+[game]*5):
                 self.assertEqual([w['rect'] for w in discover_windows(image, 'pc1')['windows']],
                                  sorted(expected, key=lambda r: (r[1], r[0])))
@@ -148,7 +150,7 @@ class GeometryTests(unittest.TestCase):
         incorrect[0][3] -= 20
         game = [dict(text=t, score=1., x=.2+i*.1, y=.04, w=.06, h=.04)
                 for i, t in enumerate(('活动', '排行'))]
-        with patch('window_targets.layout_detector', return_value=lambda *args: (incorrect, titles)):
+        with patch('window_targets.layout_module', return_value=SimpleNamespace(detect_windows=lambda *args: (incorrect, titles))):
             with patch('window_targets.region_ocr', side_effect=[titles]+[game]*5):
                 self.assertEqual([w['rect'] for w in discover_windows(image, 'pc1')['windows']],
                                  sorted(expected, key=lambda r: (r[1], r[0])))
