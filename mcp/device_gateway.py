@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import errno
+import fcntl
 import json
 import os
 import signal
@@ -64,8 +65,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bridge_fleet  # noqa: E402
+from skills._framework.worker_locks import worker_lease  # noqa: E402
 
 IDLE_EXIT_S = 300.0     # no bridge and no client traffic -> exit
+INPUT_IDLE_S = 600.0
+INPUT_COMMANDS = frozenset(('click', 'drag', 'key', 'move', 'scroll', 'send_2fa', 'type'))
 ACCEPT_TIMEOUT_S = 1.0
 # bridge.rs runs its io_loop once: after a disconnect the IPC keeps answering
 # but the session never comes back on its own. Respawn an owned bridge only
@@ -106,6 +110,9 @@ class Gateway:
         self.frame_connected: bool | None = None
         self.frame_hits = 0
         self.last_activity = time.monotonic()
+        self.last_input = self.last_activity
+        self.input_idle = False
+        self.used_by_worker = False
         self.dead_since: float | None = None
         self.dead_traffic_at = 0.0
         self.shutdown_pending = threading.Event()
@@ -119,11 +126,24 @@ class Gateway:
         if cmd.startswith("gateway_"):
             return 0x01, self.control(cmd, request)
         self.last_activity = time.monotonic()
+        if not self.used_by_worker:
+            with worker_lease(self.port) as lease:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.used_by_worker = True
         try:
             # One global action lock: every proxied command (reads included)
             # is serialized device-wide, which is what makes press/release
             # pairs atomic across ALL MCP proxies sharing this device.
             with self.dev.action():
+                if self.stopping.is_set():
+                    raise RuntimeError('gateway is shutting down')
+                if self.input_idle and cmd not in INPUT_COMMANDS:
+                    raise RuntimeError('connection released after 10 minutes without input; call restart_bridge')
+                if cmd in INPUT_COMMANDS or self.dev.spawned is None:
+                    self.last_input = time.monotonic()
+                    self.input_idle = False
                 if cmd == "frame":
                     return self.cached_frame()
                 return self.dev.ipc(request)
@@ -191,6 +211,8 @@ class Gateway:
                 return _json(dict(ok=True, msg=msg))
             if cmd == "gateway_restart":
                 msg = self.dev.restart()
+                self.last_input = time.monotonic()
+                self.input_idle = False
                 self.frame_seq = self.frame_payload = None
                 return _json(dict(ok=True, msg=msg))
             if cmd == "gateway_keep_alive":
@@ -217,11 +239,11 @@ class Gateway:
     # ---- lifecycle ------------------------------------------------------
 
     def shutdown(self) -> None:
+        self.stopping.set()
         try:
             self.dev._teardown_owned()
         except Exception:  # noqa: BLE001 — shutdown best-effort
             pass
-        self.stopping.set()
         if self.server is not None:
             try:
                 self.server.close()
@@ -238,9 +260,11 @@ class Gateway:
     def watchdog(self) -> None:
         """Sleep an idle bridge (device-global lease), replace an owned bridge
         whose session died, and exit when nothing is left to own."""
-        idle = self.dev.cfg.idle_timeout
-        interval = min(30.0, max(5.0, idle/4)) if idle else 30.0
+        interval = 5.0
         while not self.stopping.wait(interval):
+            if self._reap_worker_connection():
+                return
+            self._release_on_input_idle()
             try:
                 self.dev.sleep()
             except Exception:  # noqa: BLE001 — one bad sweep must not kill the loop
@@ -255,6 +279,41 @@ class Gateway:
                       file=sys.stderr)
                 self.shutdown()
                 return
+
+    def _reap_worker_connection(self) -> bool:
+        if not self.used_by_worker:
+            return False
+        with worker_lease(self.port) as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            if not self.dev.action_lock.acquire(blocking=False):
+                return False
+            try:
+                print(f"[gateway] {self.name}: last worker exited", file=sys.stderr)
+                self.shutdown()
+            finally:
+                self.dev.action_lock.release()
+            return True
+
+    def _release_on_input_idle(self) -> None:
+        if time.monotonic() - self.last_input < INPUT_IDLE_S:
+            return
+        if not self.dev.action_lock.acquire(blocking=False):
+            return
+        try:
+            if (self.dev.spawned is not None
+                    and time.monotonic() - self.last_input >= INPUT_IDLE_S
+                    and self.dev._teardown_owned()):
+                self.input_idle = True
+                self.frame_seq = self.frame_payload = None
+                print(f"[gateway] {self.name}: no input for {INPUT_IDLE_S:.0f}s — disconnected",
+                      file=sys.stderr)
+        except (OSError, RuntimeError) as exc:
+            print(f"[gateway] {self.name}: idle disconnect failed: {exc}", file=sys.stderr)
+        finally:
+            self.dev.action_lock.release()
 
     def _recover_dead_session(self) -> None:
         """Respawn a bridge WE spawned whose RustDesk session dropped.

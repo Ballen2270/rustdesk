@@ -26,6 +26,7 @@ Run:  conda run -n rustdesk-mcp python mcp/test_gateway.py
 from __future__ import annotations
 
 import json
+import fcntl
 import os
 import signal
 import socket
@@ -246,6 +247,8 @@ config = "{child}"
 """)
 
     import bridge_fleet
+    from device_gateway import Gateway, INPUT_IDLE_S
+    from skills._framework.worker_locks import worker_lease
 
     fake = FakeBridge(BRIDGE_PORT)
     fake.start()
@@ -416,6 +419,36 @@ idle_timeout = 600
             pass
         check("concurrent spawn: cleanup released the port",
               wait_until(lambda: port_free(GATEWAY_PORT), 10.0))
+
+        # Two worker lifetimes share one connection, including when the first stops.
+        first = worker_lease(GATEWAY_PORT)
+        with first, worker_lease(GATEWAY_PORT) as second:
+            for lease in (first, second):
+                fcntl.flock(lease, fcntl.LOCK_SH)
+            rdev.ipc_json({"cmd": "status"})
+            first.close()
+            time.sleep(5.5)
+            check("remaining worker keeps gateway alive", rdev.ipc_json({"cmd": "status"})["connected"])
+        check("last worker releases gateway and owned bridge",
+              wait_until(lambda: port_free(GATEWAY_PORT) and port_free(BRIDGE_PORT), 12.0))
+
+        gateway = Gateway(spawn_toml, "respawn")
+        try:
+            gateway.reply({"cmd": "status"})
+            gateway.last_input = time.monotonic()-INPUT_IDLE_S-1
+            gateway.reply({"cmd": "status"})
+            gateway.reply({"cmd": "gateway_keep_alive", "minutes": 5})
+            gateway._release_on_input_idle()
+            check("status and keep_alive do not prevent input-idle disconnect",
+                  gateway.dev.spawned is None and gateway.input_idle)
+            _, payload = gateway.reply({"cmd": "status"})
+            check("passive polling cannot re-open input-idle connection",
+                  not json.loads(payload)["ok"] and gateway.dev.spawned is None)
+            gateway.reply({"cmd": "click", "x": 1, "y": 2})
+            check("new input re-opens the connection", gateway.dev.spawned is not None
+                  and not gateway.input_idle)
+        finally:
+            gateway.shutdown()
     finally:
         fake.close()
         for port in (BRIDGE_PORT, GATEWAY_PORT):

@@ -1,18 +1,47 @@
 #!/usr/bin/env python3
 """Planning, cycle-driving, retry and stop-boundary regressions (offline)."""
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock
 
+from PIL import Image
+
 from fuben import (DBUTTONS, DLG_OPT, FubenWorkflow, advance, begin_action,
-                   build_screens, build_workflow, default_knight, dialog_option,
-                   enter_button, make_state, next_target, open_run, ready_buttons,
+                   build_screens, build_workflow, card_art, default_knight, dialog_option,
+                   enter_button, make_state, next_target, normal_card, open_run, ready_buttons,
                    reject_bands, snap_from_anchors, task_row, titlebar_runs,
                    validate, wildcard_row)
+from _framework.worker_locks import input_transaction, reserve_window
 
 CFG = dict(device='pc1', calibrated=True, native_resolution=[1600, 600],
            activity_list_scroll=[.65, .25, .22, .32],
            windows=[dict(name='left', rect=[0, 0, 760, 570], identity='left leader'),
                     dict(name='right', rect=[800, 0, 760, 570], identity='right leader')])
+
+
+class SharedWorkers(unittest.TestCase):
+    def test_disjoint_windows_can_run_and_stop_independently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with reserve_window('pc3', [650, 30, 650, 490], root):
+                with reserve_window('pc3', [650, 550, 650, 480], root):
+                    with self.assertRaisesRegex(RuntimeError, 'overlaps'):
+                        reserve_window('pc3', [655, 40, 640, 480], root)
+                with reserve_window('pc3', [655, 550, 640, 480], root):
+                    pass
+
+    def test_input_transactions_exclude_all_other_same_device_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with input_transaction('pc3', True, root) as acquired:
+                self.assertTrue(acquired)
+                with input_transaction('pc3', True, root) as competing:
+                    self.assertFalse(competing)
+                with input_transaction('pc2', True, root) as separate:
+                    self.assertTrue(separate)
+            with input_transaction('pc3', True, root) as acquired:
+                self.assertTrue(acquired)
 
 
 def item(text, x, y, w=.08, h=.03, score=.9):
@@ -55,8 +84,8 @@ class Policy(unittest.TestCase):
         self.s = make_state(2, 2)
         self.s['initialized'] = True
 
-    def step(self, state, t, items=(), pos=None):
-        return advance(self.s, obs(state, pos), list(items), t, self.wf, CFG)
+    def step(self, state, t, items=(), pos=None, tab=None):
+        return advance(self.s, dict(obs(state, pos), dungeon_tab=tab), list(items), t, self.wf, CFG)
 
     # ---- planning ----
 
@@ -109,11 +138,14 @@ class Policy(unittest.TestCase):
         self.step('dungeon_panel', 8)
         self.assertEqual(self.step('dungeon_panel', 9), 'pick_knight_tab')
         begin_action(self.s, 'pick_knight_tab', 9)
-        self.assertIsNone(self.step('dungeon_panel', 10))  # pending confirms
-        self.assertEqual(self.step('dungeon_panel', 11), 'enter_dungeon')
-        begin_action(self.s, 'enter_dungeon', 11)
+        self.assertIsNone(self.step('dungeon_panel', 10, tab='normal'))
+        self.assertEqual(self.step('dungeon_panel', 15, tab='normal'), 'pick_knight_tab')
+        begin_action(self.s, 'pick_knight_tab', 15)
+        self.assertIsNone(self.step('dungeon_panel', 16, tab='knight'))
+        self.assertEqual(self.step('dungeon_panel', 17, tab='knight'), 'enter_dungeon')
+        begin_action(self.s, 'enter_dungeon', 17)
         self.assertEqual(self.s['pending'], 'enter_dungeon')
-        self.step('knight_wait', 12)                      # confirm opens the run
+        self.step('knight_wait', 18)                      # confirm opens the run
         self.assertTrue(self.s['run_open'])
 
     def test_panel_without_dungeon_rows_retabs_before_hunting(self):
@@ -184,7 +216,7 @@ class Policy(unittest.TestCase):
         self.claimed_run()
         self.step('knight_wait', 10)
         self.assertIsNone(self.step('dungeon_panel', 20))   # streak gate
-        self.assertEqual(self.step('dungeon_panel', 25), 'enter_dungeon')
+        self.assertEqual(self.step('dungeon_panel', 25, tab='knight'), 'enter_dungeon')
 
     def test_enter_timeout_later_pauses(self):
         self.claimed_run()
@@ -254,7 +286,10 @@ class Policy(unittest.TestCase):
         begin_action(self.s, 'close_reward', 7)
         self.assertIsNone(self.step('dungeon_done', 8))      # streak gate
         self.assertEqual(self.step('dungeon_done', 9), 'finish_dungeon')
-        self.assertEqual(self.s['knight'], 1)     # counted at the gray box
+        self.assertEqual(self.s['knight'], 0)
+        begin_action(self.s, 'finish_dungeon', 9)
+        self.step('normal', 10)
+        self.assertEqual(self.s['knight'], 1)
         self.assertFalse(self.s['run_open'])
         self.assertEqual(next_target(self.s), 'knight')
 
@@ -262,20 +297,28 @@ class Policy(unittest.TestCase):
         self.claimed_run()
         self.step('dungeon_done', 6)
         self.assertEqual(self.step('dungeon_done', 7), 'finish_dungeon')
-        self.assertEqual(self.s['knight'], 1)
-        begin_action(self.s, 'finish_dungeon', 7)
-        self.assertIsNone(self.step('dungeon_done', 8))   # run already closed
-        self.assertEqual(self.s['knight'], 1)
+        self.assertEqual(self.step('dungeon_done', 8), 'finish_dungeon')  # lock was busy
+        self.assertEqual(self.s['knight'], 0)
+        begin_action(self.s, 'finish_dungeon', 8)
+        self.assertIsNone(self.step('dungeon_done', 9))
+        self.assertIsNone(self.step('dungeon_map', 10))
+        self.assertEqual(self.s['knight'], 0)
         self.assertIsNone(self.step('normal', 20))        # pending confirms
+        self.assertEqual(self.s['knight'], 1)
         self.assertNotIn('paused', self.s)
 
     def test_normal_run_counts_normal_slot(self):
         self.s['knight'] = 2
-        self.claimed_run()
-        self.s['entering'] = 'normal'
+        self.s.update(initialized=True, entering='normal', pending_normal_card='card')
+        begin_action(self.s, 'enter_dungeon', 4)
+        self.step('dungeon_map', 5)
+        self.assertNotIn('cleared_normal_cards', self.s)
         self.step('dungeon_done', 6)
         self.step('dungeon_done', 7)
+        begin_action(self.s, 'finish_dungeon', 7)
+        self.step('normal', 8)
         self.assertEqual(self.s['normal'], 1)
+        self.assertEqual(self.s['cleared_normal_cards'], ['card'])
 
     def test_second_run_still_counts_after_first_finish(self):
         # Live mock failure: `finishing` survived the first finish click and
@@ -289,6 +332,8 @@ class Policy(unittest.TestCase):
         self.s['entering'] = 'knight'
         self.s.update(seen='dungeon_done', streak=2)
         self.assertEqual(self.step('dungeon_done', 10), 'finish_dungeon')
+        begin_action(self.s, 'finish_dungeon', 10)
+        self.step('normal', 11)
         self.assertEqual(self.s['knight'], 2)              # counted again
         self.assertFalse(self.s['run_open'])
 
@@ -387,6 +432,32 @@ class Policy(unittest.TestCase):
         items = [item('进入', .50, .78, w=.06), item('进入', .25, .78, w=.06),
                  item('已通关', .75, .78, w=.08)]
         self.assertEqual(enter_button(items)['x'], .25)
+
+    def test_enter_button_joins_adjacent_split_glyphs(self):
+        left = item('进', .25, .759, w=.034, h=.046)
+        right = item('入', .278, .757, w=.042, h=.052)
+        self.assertIsNone(enter_button([left, dict(right, x=.50)]))
+        self.assertAlmostEqual(enter_button([left, right])['w'], .07)
+
+    def test_normal_card_skips_cleared_art_after_columns_swap(self):
+        screens = Path(__file__).resolve().parents[1] / 'references/screens'
+        with Image.open(screens / '4.png') as original:
+            unstamped = original.crop((0, 25, original.width, original.height))
+        with Image.open(screens / '26.png') as original:
+            frame = original.crop((0, 25, original.width, original.height))
+        left = item('进入', .255, .76, w=.06)
+        right = item('进入', .503, .76, w=.06)
+        state = dict(normal=1, cleared_normal_cards=[card_art(unstamped, right)])
+        self.assertEqual(normal_card(frame, [right, left], state)[0], left)
+        self.assertIsNone(normal_card(frame, [right], state))
+        panel = frame.copy()
+        first, second = (103, 150, 287, 420), (294, 150, 478, 420)
+        panel.paste(frame.crop(second), first[:2])
+        panel.paste(frame.crop(first), second[:2])
+        self.assertEqual(normal_card(panel, [left, right], state)[0], right)
+        self.assertIsNone(normal_card(panel, [left, right], dict(normal=1)))
+        resumed = dict(normal=0, skip_normal_cards=state['cleared_normal_cards'])
+        self.assertEqual(normal_card(panel, [left, right], resumed)[0], right)
 
     def test_task_row_ignores_panel_tabs(self):
         items = [item('任务', .84, .17), item('影之逝', .82, .26)]

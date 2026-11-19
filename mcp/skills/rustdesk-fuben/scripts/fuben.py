@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Apple Vision/Pillow recognition and serial RustDesk MCP dungeon runs.
+"""Local OCR/Pillow recognition and serial RustDesk MCP dungeon runs.
 
 Knight dungeons first (3 on Monday, otherwise 2), then the two daily normal
 dungeons. While a leader sits on the knight ready screen, the member clients
@@ -14,10 +14,10 @@ import argparse
 import asyncio
 import base64
 import datetime
-import fcntl
 import io
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -28,17 +28,20 @@ import subprocess
 import sys
 import time
 
-from PIL import Image
+from PIL import Image, ImageStat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from _framework.artifacts import event_logger, save, shot_name
 from _framework.humanize import ClickPlanner, ScrollPlanner
 from _framework.ocr_cache import RegionOCRCache
-from _framework.session import load_spec, lease_keeper, make_call, open_session
+from _framework.worker_locks import device_locks, input_transaction, require_gateways, reserve_window
+from _framework.session import worker_connections, load_spec, lease_keeper, make_call, open_session
 from _framework.vision import BattleAnchors, ocr, region_ocr, text_hits
 from _framework.window_targets import locate_targets
 from _framework.workflow import (ClickEntry, ClickPoint, ClickText, Node,
                                  Screen, Workflow, find_text)
+
+DEFAULT_OCR_BACKEND = 'rapidocrlite-metal'
 
 TOP = (0, 0, 1, .13)
 MAP = (.04, 0, .18, .12)
@@ -185,7 +188,7 @@ def build_workflow(cfg):
         Node('close_reward', 'reward', ClickText('点击屏幕继续', REWARD_TXT),
              ['dungeon_done', 'dungeon_map'], 30),
         Node('finish_dungeon', 'dungeon_done', ClickText('副本已完成', DTASK_STEP),
-             ['normal', 'dungeon_map', 'activity_panel', 'baixiao_menu'], 60),
+             ['normal', 'activity_panel', 'baixiao_menu'], 60),
         Node('dismiss_overlay', 'unknown', ClickPoint(DIALOG_TAP),
              ['normal', 'dungeon_map', 'activity_panel', 'baixiao_menu',
               'dungeon_panel', 'npc_dialog', 'battle', 'knight_wait', 'reward',
@@ -209,14 +212,65 @@ def task_row(items):
     return None
 
 
-def enter_button(items, avoid_x=None):
-    """Leftmost available 进入 card button. A finished normal card keeps its
-    yellow 进入 (only a stamp on the art changes), so repeats are excluded
-    positionally: avoid_x drops the column of the previous enter."""
+def enter_buttons(items):
     hits = [it for it in items if text_hits([it], '进入', DBUTTONS)]
-    if avoid_x is not None:
-        hits = [it for it in hits if abs((it['x']+it['w']/2)-avoid_x) > .06]
-    return min(hits, key=lambda it: it['x']) if hits else None
+    # Metal OCR can split the two widely spaced glyphs on the same button.
+    for left in items:
+        if left['text'].strip() != '进' or not text_hits([left], '进', DBUTTONS, .75):
+            continue
+        for right in items:
+            if right['text'].strip() != '入' or not text_hits([right], '入', DBUTTONS, .75):
+                continue
+            dx = right['x'] - left['x']
+            ly = left['y'] + left['h']/2
+            ry = right['y'] + right['h']/2
+            if not (.015 <= dx <= .055 and abs(ly-ry) <= .018):
+                continue
+            y = min(left['y'], right['y'])
+            hits.append(dict(text='进入', x=left['x'], y=y,
+                             w=right['x']+right['w']-left['x'],
+                             h=max(left['y']+left['h'], right['y']+right['h'])-y))
+    return sorted(hits, key=lambda it: it['x'])
+
+
+def enter_button(items):
+    return next(iter(enter_buttons(items)), None)
+
+
+def selected_dungeon_tab(image):
+    blue = []
+    for x in (.151, .299):
+        sample = image.crop((round(x*image.width), round(.208*image.height),
+                             round((x+.021)*image.width), round(.23*image.height)))
+        blue.append(ImageStat.Stat(sample.convert('RGB')).mean[2])
+    if min(blue) < 130 < max(blue) and abs(blue[0]-blue[1]) >= 40:
+        return 'normal' if blue[0] < blue[1] else 'knight'
+    return None
+
+
+def card_art(image, button):
+    center = button['x'] + button['w']/2
+    # The upper illustration stays visible when the lower 已通关 stamp appears.
+    box = (round((center-.062)*image.width), round(.32*image.height),
+           round((center+.062)*image.width), round(.53*image.height))
+    return image.crop(box).resize((12, 12), Image.Resampling.BOX).convert('RGB').tobytes().hex()
+
+
+def art_distance(first, second):
+    a, b = bytes.fromhex(first), bytes.fromhex(second)
+    return sum(abs(x-y) for x, y in zip(a, b))/len(a)
+
+
+def normal_card(image, items, state):
+    cleared = state.get('cleared_normal_cards', [])
+    if len(cleared) != state['normal']:
+        return None  # An adopted run can finish without a known card identity.
+    for button in enter_buttons(items):
+        art = card_art(image, button)
+        if all(art_distance(art, previous) > 24
+               for previous in cleared + state.get('skip_normal_cards', [])):
+            return button, art
+    return None
 
 
 def ready_buttons(items):
@@ -441,6 +495,7 @@ def recognize(img, wf, anchors=None, active=False, cache=None):
                 ('跳过剧情', SKIP), ('请选择要做的事', DLG_HEAD), ('请选择要做的事', BAI_HEAD))):
             state, source = 'battle', 'local_battle_anchors'
     return dict(state=state, source=source, map_position=map_position(items),
+                dungeon_tab=selected_dungeon_tab(img) if state == 'dungeon_panel' else None,
                 recognition_seconds=round(time.monotonic()-started, 4)), items
 
 
@@ -502,6 +557,10 @@ def open_run(s, now):
 def close_run(s, now):
     """Count the finished dungeon and reset the between-run bookkeeping."""
     kind = s.get('entering') or next_target(s) or 'knight'
+    if kind == 'normal':
+        card = s.pop('active_normal_card', None)
+        if card is not None:
+            s.setdefault('cleared_normal_cards', []).append(card)
     s[kind] = s.get(kind, 0)+1
     s.update(run_open=False, entering=None, battle_seen=False, finishing=None)
     s.pop('run_since', None)
@@ -560,7 +619,8 @@ def advance(s, obs, items, now, wf, cfg, execute=True, rng=None):
     pending = s.get('pending')
     if pending:
         node = wf.nodes[pending]
-        if state in node.expect:
+        tab = {'pick_knight_tab': 'knight', 'pick_normal_tab': 'normal'}.get(pending)
+        if state in node.expect and (tab is None or obs.get('dungeon_tab') == tab):
             s['confirmed'] = pending
             s.pop('pending', None)
             s.pop('sent', None)
@@ -572,8 +632,17 @@ def advance(s, obs, items, now, wf, cfg, execute=True, rng=None):
             if pending == 'enter_dungeon':
                 open_run(s, now)
                 s['entering'] = s.get('entering') or next_target(s)
+                if s['entering'] == 'normal':
+                    s['active_normal_card'] = s.pop('pending_normal_card', None)
                 s['enter_attempts'] = 0   # a fresh queue budget per dungeon
                 s['enter_none'] = 0
+            if pending == 'finish_dungeon':
+                close_run(s, now)
+                return None
+        elif tab and state == 'dungeon_panel' and now-s['sent'] > 5 and s.get('tab_retries', 0) < 2:
+            s['tab_retries'] = s.get('tab_retries', 0)+1
+            s.pop('pending', None)
+            return pending
         elif pending in ('enter_dungeon', 'join_dungeon') and state == node.source:
             budget = (('join_attempts', 'max_join_retries') if pending == 'join_dungeon'
                       else ('enter_attempts', 'max_enter_retries'))
@@ -655,8 +724,6 @@ def advance(s, obs, items, now, wf, cfg, execute=True, rng=None):
         if state == 'reward':
             return 'close_reward'
         if state == 'dungeon_done':
-            if not s.get('finishing'):
-                close_run(s, now)   # gray box sighting completes the run
             return 'finish_dungeon'
         if state == 'npc_dialog':
             # The screen signature IS the gate (prompt 请选择要做的事). The
@@ -695,7 +762,7 @@ def advance(s, obs, items, now, wf, cfg, execute=True, rng=None):
                 return None
             s.pop('retry_at', None)
             s['tab_pending'] = 'knight'
-            return 'enter_dungeon'
+            return 'enter_dungeon' if obs.get('dungeon_tab') == 'knight' else 'pick_knight_tab'
         return None
     # ---- between runs: walk the panel path toward the next target ----
     if state in ('dungeon_map', 'battle', 'reward', 'dungeon_done'):
@@ -734,8 +801,11 @@ def advance(s, obs, items, now, wf, cfg, execute=True, rng=None):
             return None
         s.pop('retry_at', None)
         if s.get('tab_pending'):
-            return 'enter_dungeon'
+            if obs.get('dungeon_tab') == s['tab_pending']:
+                return 'enter_dungeon'
+            return 'pick_knight_tab' if s['tab_pending'] == 'knight' else 'pick_normal_tab'
         target = next_target(s)
+        s.pop('tab_retries', None)
         s['tab_pending'] = target
         s['entering'] = target
         return 'pick_knight_tab' if target == 'knight' else 'pick_normal_tab'
@@ -743,6 +813,8 @@ def advance(s, obs, items, now, wf, cfg, execute=True, rng=None):
 
 
 def validate(cfg):
+    if type(cfg.get('shared_device', False)) is not bool:
+        raise ValueError('shared_device must be boolean')
     if type(cfg.get('ocr_cache', True)) is not bool:
         raise ValueError('ocr_cache must be boolean')
     if not cfg.get('calibrated'):
@@ -753,6 +825,8 @@ def validate(cfg):
     windows = cfg.get('windows', [])
     if not 1 <= len(windows) <= 2 or len({w['name'] for w in windows}) != len(windows):
         raise ValueError('Requires one or two distinct windows')
+    if cfg.get('shared_device') and (len(windows) != 1 or cfg.get('autocal', True)):
+        raise ValueError('Shared workers require one window and autocal:false')
     rects = []
     for win in windows:
         if not re.fullmatch(r'[a-z0-9_-]+', win['name']) or not win.get('identity'):
@@ -776,6 +850,11 @@ def validate(cfg):
         nt = win.get('normal_runs', cfg.get('normal_runs', 2))
         if type(nt) is not int or not 0 <= nt <= 3:
             raise ValueError('normal_runs must be an integer in 0..3')
+        skip = win.get('skip_normal_cards', [])
+        if not isinstance(skip, list) or any(
+                not isinstance(art, str) or not re.fullmatch(r'[0-9a-f]{864}', art)
+                for art in skip):
+            raise ValueError('Invalid skip_normal_cards')
     box = cfg.get('activity_list_scroll', [.65, .25, .22, .32])
     if len(box) != 4 or any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 or v > 1 for v in box) or min(box[2:]) <= 0 or box[0]+box[2] > 1 or box[1]+box[3] > 1:
         raise ValueError('Invalid activity_list_scroll')
@@ -822,21 +901,15 @@ async def run(args):
     shared_members = [d for d in member_devs if d in devices]
     other_members = [d for d in member_devs if d not in shared_members]
     all_devs = sorted(set(devices) | set(member_devs))
-    locks = []
-    # Shared and legacy activity locks.
-    lock_devs = set(all_devs)
-    try:
-        for dev in sorted(lock_devs):
-            for tag in ('device', 'jianhui', 'menpai', 'mijing', 'zhuagui', 'fuben'):
-                lock = open(f'/private/tmp/rustdesk-{tag}-{dev}.lock', 'a')
-                locks.append(lock)
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except Exception:
-        for lock in locks:
-            lock.close()
-        raise
+    shared = cfg.get('shared_device', False)
+    if shared:
+        require_gateways(spec, args.repo.resolve(), all_devs)
+    locks = device_locks(all_devs, shared)
     args.output.mkdir(parents=True, exist_ok=False)
     states = [make_state(*plan) for plan in plans]
+    for win, state in zip(cfg['windows'], states):
+        if win.get('skip_normal_cards'):
+            state['skip_normal_cards'] = win['skip_normal_cards']
     anchors = [BattleAnchors() for _ in states]
     caches = [RegionOCRCache(region_ocr) if cfg.get('ocr_cache', True) else None
               for _ in states]
@@ -1011,7 +1084,10 @@ async def run(args):
                 if time.monotonic() < member_next.get(dev, 0):
                     continue
                 try:
-                    await sweep_members(dev)
+                    with input_transaction(dev, shared) as acquired:
+                        if not acquired:
+                            continue
+                        await sweep_members(dev)
                 except Exception as exc:
                     event(device=dev, member_error=str(exc))
                 cool_member(dev)
@@ -1028,15 +1104,15 @@ async def run(args):
             return
         target = None
         if action == 'join_dungeon':
-            entry, target = wildcard_row(check_items)
+            _, target = wildcard_row(check_items)
             if target is None:
-                if entry is not None or find_text(check_items, '-普通', LIST) is not None:
-                    # Done rows show 已完成; only a scroll can find a live one.
+                if find_text(check_items, '-普通', LIST) is not None or s.get('daily_selected'):
+                    # Re-selecting 日常活动 returns to the top, often above all dungeons.
                     attempt = s.get('entry_attempts', 0)
                     if attempt >= cfg.get('max_scrolls', 8):
                         s['paused'] = 'no live -普通 dungeon entry after bounded search'
                         return
-                    direction = -1 if attempt < cfg.get('max_scrolls', 8)//2 else 1
+                    direction = 1 if attempt < cfg.get('max_scrolls', 8)//2 else -1
                     s['entry_attempts'] = attempt+1
                     before = shot_name(win['name'], 'scroll-before')
                     image.save(args.output/before)
@@ -1067,10 +1143,13 @@ async def run(args):
             # prompt is fixed; its text rotates and is never trusted.
             target = dialog_option(check_items)
         elif action == 'enter_dungeon':
-            # Normal runs must walk DISTINCT dungeons: a finished card keeps
-            # a clickable 进入, so exclude the previous enter's column.
-            avoid = s.get('last_enter_x') if s.get('entering') == 'normal' else None
-            target = enter_button(check_items, avoid)
+            normal_entry = s.get('entering') == 'normal'
+            if check.get('dungeon_tab') != s.get('entering'):
+                image.save(args.output/shot_name(win['name'], 'wrong-tab-before'))
+                event(window=win['name'], action_aborted=action, reason='dungeon tab changed')
+                return
+            card = normal_card(image, check_items, s) if normal_entry else None
+            target = (card[0] if card else None) if normal_entry else enter_button(check_items)
             if target is None:
                 # A flaky read of the button row retries instead of freezing;
                 # genuinely exhausted panels still surface as a pause.
@@ -1117,6 +1196,29 @@ async def run(args):
             after.save(args.output/shot_name(win['name'], action+'-after'))
             return
         moved_image = await capture(win)
+        if action == 'enter_dungeon' and selected_dungeon_tab(moved_image) != s['entering']:
+            moved_image.save(args.output/shot_name(win['name'], 'wrong-tab-after'))
+            event(window=win['name'], action_aborted=action, reason='dungeon tab changed after cursor travel')
+            return
+        if action == 'enter_dungeon' and normal_entry:
+            read = cache.read if cache is not None else region_ocr
+            moved_items = await asyncio.to_thread(read, moved_image, DBUTTONS, 2)
+            moved_card = normal_card(moved_image, moved_items, s)
+            if moved_card is None:
+                moved_items = await asyncio.to_thread(read, moved_image, DBUTTONS, 1)
+                moved_card = normal_card(moved_image, moved_items, s)
+            if moved_card is None:
+                event(window=win['name'], action_aborted=action, reason='normal card no longer verified')
+                return
+            moved_button, moved_art = moved_card
+            if (art_distance(card[1], moved_art) > 12
+                    or not (moved_button['x']*w <= px <= (moved_button['x']+moved_button['w'])*w
+                            and moved_button['y']*h <= py <= (moved_button['y']+moved_button['h'])*h)):
+                event(window=win['name'], action_aborted=action, reason='normal card changed after cursor travel')
+                return
+            s['pending_normal_card'] = moved_art
+            px = round((moved_button['x'] + moved_button['w']/2)*w)
+            py = round((moved_button['y'] + moved_button['h']/2)*h)
         if not fixed:
             moved_obs, moved_items = await asyncio.to_thread(recognize, moved_image, wf, cache=cache)
             moved_target = (wildcard_row(moved_items)[1] if action == 'join_dungeon'
@@ -1134,11 +1236,9 @@ async def run(args):
         event(window=win['name'], intent=action, before=before,
               knight=s['knight'], normal=s['normal'])
         persist()  # Uncertain delivery remains visible even if this call fails.
-        await call('click', dev_of(win), x=x0+px, y=y0+py, humanize=True)
+        await call('click', dev_of(win), x=x0+px, y=y0+py,
+                   humanize=not (action == 'enter_dungeon' and normal_entry))
         event(window=win['name'], sent=action)
-        if action == 'enter_dungeon' and s.get('entering') == 'normal':
-            s['last_enter_x'] = box[0]+box[2]/2   # next normal enters elsewhere
-            persist()
         if action == 'skip_story':
             # The skip button is mashy by nature: 2-4 human-paced presses.
             for _ in range(rng.randint(1, 3)):
@@ -1164,9 +1264,12 @@ async def run(args):
         if all(next_target(s) is None for s in states):
             summary['status'] = 'complete'
         else:
-            async with open_session(spec, args.repo.resolve(), {'RUSTDESK_SCREENSHOT_DIR': ''}) as session:
+            async with worker_connections(spec, args.repo.resolve(), all_devs), open_session(spec, args.repo.resolve(), {'RUSTDESK_SCREENSHOT_DIR': ''}) as session:
                 call = make_call(session, stopping)
                 await locate_targets(cfg, call, args.output, 'fuben')
+                if shared:
+                    win = cfg['windows'][0]
+                    locks.append(reserve_window(dev_of(win), win['rect']))
                 keep = lease_keeper(call, all_devs)
                 worker = asyncio.create_task(member_worker()) if other_members else None
                 if cfg.get('autocal', True):
@@ -1204,7 +1307,9 @@ async def run(args):
                                       knight=s['knight'], normal=s['normal'])
                             persist()
                             if args.execute and action:
-                                await execute_node(action, win, s, obs, items, caches[i])
+                                with input_transaction(dev_of(win), shared) as acquired:
+                                    if acquired:
+                                        await execute_node(action, win, s, obs, items, caches[i])
                             save(args.output/f"recognition-{win['name']}.json", dict(observation=obs, items=items))
                             with (args.output/'timeline.jsonl').open('a') as f:
                                 f.write(json.dumps(dict(time=time.time(), window=win['name'], **obs,
@@ -1233,13 +1338,18 @@ async def run(args):
                             if time.monotonic() < member_next.get(dev, 0):
                                 continue
                             try:
-                                await sweep_members(dev)
+                                with input_transaction(dev, shared) as acquired:
+                                    if not acquired:
+                                        continue
+                                    await sweep_members(dev)
                             except Exception as exc:
                                 event(device=dev, member_error=str(exc))
                             cool_member(dev)
                             shared_swept += 1
                         persist()
                     budget = max(10, 7*len(states)) + (8*len(shared_members) if shared_swept else 0)
+                    if shared:
+                        budget = 45
                     if summary['loop_seconds'] > budget:
                         raise RuntimeError('Loop exceeded observation budget; inspect latency')
                     if all(s.get('paused') or next_target(s) is None for s in states):
@@ -1285,6 +1395,7 @@ def main():
     live.add_argument('--no-viewer', dest='viewer', action='store_false')
     live.add_argument('--viewer-port', type=int, default=8792)
     args = parser.parse_args()
+    os.environ.setdefault('RUSTDESK_OCR_BACKEND', DEFAULT_OCR_BACKEND)
     if args.command == 'inspect':
         image = Image.open(args.image).convert('RGB')
         if args.rect:

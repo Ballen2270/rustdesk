@@ -125,39 +125,67 @@ def _vision_perform(build):
 
 
 def ocr(img):
+    """Return text, confidence and normalized boxes for the configured backend."""
+    backend = os.environ.get('RUSTDESK_OCR_BACKEND', 'vision')
+    if backend in ('rapidocr', 'rapidocrlite-metal'):
+        if __package__:
+            from .rapid_ocr import ocr as rapid_ocr
+        else:
+            from rapid_ocr import ocr as rapid_ocr
+        if backend == 'rapidocrlite-metal':
+            return rapid_ocr(img, metal=True)
+        return rapid_ocr(img)
+    if backend != 'vision':
+        raise ValueError(f'Unknown RUSTDESK_OCR_BACKEND: {backend}')
+
+    import objc
     import Quartz
     import Vision
-    buf = io.BytesIO()
-    img.convert('RGB').save(buf, format='PNG')
-    raw = buf.getvalue()
-    data = Quartz.CFDataCreate(None, raw, len(raw))
-    src = Quartz.CGImageSourceCreateWithData(data, None)
-    if src is None:
-        raise RuntimeError('Cannot decode OCR image')
-    cg = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
 
-    def perform():
-        req = Vision.VNRecognizeTextRequest.alloc().init()
-        req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-        req.setRecognitionLanguages_(['zh-Hans', 'en-US'])
-        handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg, None)
-        ok, err = handler.performRequests_error_([req], None)
-        if not ok:
-            raise RuntimeError(str(err))
-        return req
-    req = _vision_perform(perform)
-    items = []
-    for obs in req.results() or []:
-        candidates = obs.topCandidates_(1)
-        if not candidates:
-            continue
-        candidate = candidates[0]
-        b = obs.boundingBox()
-        items.append(dict(text=str(candidate.string()).replace(' ', ''),
-                          score=float(candidate.confidence()),
-                          x=float(b.origin.x), y=float(1-b.origin.y-b.size.height),
-                          w=float(b.size.width), h=float(b.size.height)))
-    return items
+    def run():
+        buf = io.BytesIO()
+        img.convert('RGB').save(buf, format='PNG')
+        raw = buf.getvalue()
+        data = Quartz.CFDataCreate(None, raw, len(raw))
+        src = Quartz.CGImageSourceCreateWithData(data, None)
+        if src is None:
+            raise RuntimeError('Cannot decode OCR image')
+        cg = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
+
+        def perform():
+            req = Vision.VNRecognizeTextRequest.alloc().init()
+            req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+            req.setRecognitionLanguages_(['zh-Hans', 'en-US'])
+            handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg, None)
+            ok, err = handler.performRequests_error_([req], None)
+            if not ok:
+                raise RuntimeError(str(err))
+            return req
+        req = _vision_perform(perform)
+        items = []
+        for obs in req.results() or []:
+            candidates = obs.topCandidates_(1)
+            if not candidates:
+                continue
+            candidate = candidates[0]
+            b = obs.boundingBox()
+            # Extract into plain Python values INSIDE the pool: once it
+            # drains, every native object above (data, source, cg image,
+            # request, handler, results, observations, candidates) is
+            # released. Returning the dicts below hands out no Cocoa refs.
+            items.append(dict(text=str(candidate.string()).replace(' ', ''),
+                              score=float(candidate.confidence()),
+                              x=float(b.origin.x), y=float(1-b.origin.y-b.size.height),
+                              w=float(b.size.width), h=float(b.size.height)))
+        return items
+
+    # These calls live on long-lived asyncio worker threads. Without a pool
+    # per call, every autoreleased Cocoa object (images, requests, handlers,
+    # result arrays) accumulates until some outer, unrelated drain — a
+    # resource leak that grows with each recognition and a prime suspect for
+    # the e5rt engine degradation seen under sustained load (2026-11-16).
+    with objc.autorelease_pool():
+        return run()
 
 
 def region_ocr(img, box, scale=1):

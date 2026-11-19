@@ -595,6 +595,12 @@ class PreflightTests(Fixtures, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg['windows'][0]['rect'], [40, 200, 560, 420])
 
     async def test_all_five_runners_selected_startup_and_stop_without_inputs(self):
+        await self.check_runner_startup(shared=False)
+
+    async def test_all_five_shared_workers_start_and_stop_without_inputs(self):
+        await self.check_runner_startup(shared=True)
+
+    async def check_runner_startup(self, shared):
         root = Path(__file__).resolve().parents[3]
         self.pc1['device'], self.pc2['device'] = 'mocka', 'mockb'
         for data in (self.pc1, self.pc2):
@@ -606,7 +612,12 @@ class PreflightTests(Fixtures, unittest.IsolatedAsyncioTestCase):
         for path, data in zip(self.paths, (self.pc1, self.pc2)):
             path.write_text(json.dumps(data))
         spec = self.root/'mock-spec.json'
-        spec.write_text(json.dumps(dict(mcpServers=dict(rustdesk=dict(command='offline-mock', args=[])))))
+        server = dict(command='offline-mock', args=[])
+        if shared:
+            fleet = self.root/'mock-fleet.toml'
+            fleet.write_text('[[device]]\nname = "mocka"\ngateway_port = 21951\n')
+            server['env'] = dict(RUSTDESK_DEVICES_CONFIG=str(fleet))
+        spec.write_text(json.dumps(dict(mcpServers=dict(rustdesk=server))))
         calls = []
 
         async def tool(name, arguments):
@@ -641,9 +652,11 @@ class PreflightTests(Fixtures, unittest.IsolatedAsyncioTestCase):
                                            else 'menpai.example.json' if activity == 'menpai'
                                            else 'pc1.example.json')
                 template = json.loads(template_path.read_text())
-                template['members'] = ['mockb'] if activity == 'fuben' else []
-                cfg = build_config(template, self.paths, ['mocka:4', 'mockb:2'],
-                                   ['角色4', '角色2'], activity)
+                template['members'] = ['mockb'] if activity == 'fuben' and not shared else []
+                template['shared_device'] = shared
+                targets = ['mocka:4'] if shared else ['mocka:4', 'mockb:2']
+                identities = ['角色4'] if shared else ['角色4', '角色2']
+                cfg = build_config(template, self.paths, targets, identities, activity)
                 config_path = self.root/(activity+'.json')
                 config_path.write_text(json.dumps(cfg))
                 output = self.root/activity
@@ -677,7 +690,7 @@ class PreflightTests(Fixtures, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(state['config']['windows'][0]['rect'], [640, 480, 640, 480])
                 self.assertTrue((output/'selected-targets.json').exists())
                 self.assertTrue((output/'startup/mocka.png').exists())
-        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(calls), 5 if shared else 10)
 
 
 if __name__ == '__main__':

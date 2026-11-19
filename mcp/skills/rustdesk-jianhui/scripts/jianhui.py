@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import fcntl
 import io
 import json
 import math
@@ -22,6 +21,7 @@ from PIL import Image
 sys.path.append(str(Path(__file__).resolve().parents[2]))  # mcp/skills, for _framework
 from _framework.artifacts import save, shot_name
 from _framework.vision import BattleAnchors, green_label, ocr, region_ocr
+from _framework.worker_locks import device_locks, input_transaction, require_gateways, reserve_window, validate_shared
 from _framework.window_targets import locate_targets
 
 SLOTS = [[.20, .65, .16, .15], [.37, .68, .16, .15],
@@ -258,8 +258,9 @@ def validate(cfg, games):
             or any(type(v) is not int or v < 1 for v in base_resolution)):
         raise ValueError('Invalid native_resolution')
     windows = cfg['windows']
-    if len(windows) != 2 or len(set(w['name'] for w in windows)) != 2:
-        raise ValueError('Exactly two distinct windows required')
+    allowed = (1, 2) if cfg.get('shared_device') else (2,)
+    if len(windows) not in allowed or len(set(w['name'] for w in windows)) != len(windows):
+        raise ValueError('Invalid number of distinct windows')
     rectangles = []
     for win in windows:
         rect = win.get('rect')
@@ -283,11 +284,12 @@ def validate(cfg, games):
         if min(x, y) < 0 or not 300 <= w <= 2560 or h < 300 or x+w > nw or y+h > nh:
             raise ValueError('Invalid native content rectangle')
         rectangles.append((win.get('device', cfg['device']), rect))
-    (device_a, a), (device_b, b) = rectangles
-    if device_a == device_b and max(a[0], b[0]) < min(a[0]+a[2], b[0]+b[2]) and max(a[1], b[1]) < min(a[1]+a[3], b[1]+b[3]):
-        raise ValueError('Game content rectangles must not overlap on the same device')
-    counts = cfg.get('initial_counts', [0, 0])
-    if len(counts) != 2 or any(type(n) is not int or not 0 <= n <= games for n in counts):
+    if len(rectangles) == 2:
+        (device_a, a), (device_b, b) = rectangles
+        if device_a == device_b and max(a[0], b[0]) < min(a[0]+a[2], b[0]+b[2]) and max(a[1], b[1]) < min(a[1]+a[3], b[1]+b[3]):
+            raise ValueError('Game content rectangles must not overlap on the same device')
+    counts = cfg.get('initial_counts', [0]*len(windows))
+    if len(counts) != len(windows) or any(type(n) is not int or not 0 <= n <= games for n in counts):
         raise ValueError('Invalid initial counts')
     room_timeout = cfg.get('room_timeout', 90)
     if type(room_timeout) is not int or room_timeout < 10:
@@ -319,6 +321,7 @@ def validate(cfg, games):
 
 
 async def run(args):
+    from _framework.session import worker_connections
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     cfg = json.loads(args.config.read_text())
@@ -330,8 +333,11 @@ async def run(args):
         spec = json.loads((repo/'.mcp.json').read_text())['mcpServers']['rustdesk']
         if not spec.get('env', {}).get('RUSTDESK_DEVICES_CONFIG'):
             raise ValueError('Fleet MCP configuration required')
-    lock = open('/private/tmp/rustdesk-jianhui-pc1.lock', 'a')
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    devices = configured_devices(cfg)
+    shared = validate_shared(cfg, max_windows=2)
+    if shared:
+        require_gateways(spec, repo, devices)
+    locks = device_locks(devices, shared)
     args.output.mkdir(parents=True, exist_ok=False)
     if args.keep_frames == 'all':
         (args.output/'frames').mkdir()
@@ -356,13 +362,13 @@ async def run(args):
     deadline = time.monotonic()+args.minutes*60 if args.minutes else math.inf
     def stopping():
         return stopped or (args.output/'STOP').exists() or time.monotonic() >= deadline
-    states = [dict(count=n, active=False) for n in cfg.get('initial_counts', [0, 0])]
+    states = [dict(count=n, active=False) for n in cfg.get('initial_counts', [0]*len(cfg['windows']))]
     if args.resume_state:
         checkpoint = json.loads(args.resume_state.read_text())
         if checkpoint.get('config') != cfg or checkpoint.get('games') != args.games:
             raise ValueError('Resume checkpoint configuration mismatch')
         states = checkpoint['windows']
-        if len(states) != 2 or any(s.get('pending') or s.get('paused') for s in states):
+        if len(states) != len(cfg['windows']) or any(s.get('pending') or s.get('paused') for s in states):
             raise ValueError('Reconcile paused or pending actions before explicit resume')
     summary = dict(mode='execute' if args.execute else 'observe', status='starting',
                    games=args.games, config=cfg, windows=states)
@@ -379,7 +385,7 @@ async def run(args):
                                   env={**os.environ, **spec.get('env', {}), 'RUSTDESK_SCREENSHOT_DIR': ''})
     persist()
     try:
-        async with stdio_client(params) as (reader, writer):
+        async with worker_connections(spec, repo, devices), stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as session:
                 await asyncio.wait_for(session.initialize(), 30)
                 async def call(name, device, **kwargs):
@@ -391,6 +397,9 @@ async def run(args):
                     return result.content
 
                 await locate_targets(cfg, call, args.output, 'jianhui')
+                if shared:
+                    for win in cfg['windows']:
+                        locks.append(reserve_window(win.get('device', cfg['device']), win['rect']))
 
                 def win_device(win):
                     return win.get('device', cfg['device'])
@@ -465,28 +474,30 @@ async def run(args):
                         if confirmed:
                             s.pop('close_esc', None)
                         if args.execute and close_retry_needed(s, obs['state'], time.monotonic()):
-                            # Re-observe immediately before the retry; the first right-click may
-                            # already have closed the panel between regular polls.
-                            retry_img = await capture(win)
-                            retry_obs, _ = await asyncio.to_thread(
-                                recognize, retry_img, win['room_keyword'],
-                                win_slots[i], None, False, win_bands[i])
-                            if retry_obs['state'] == 'panel':
-                                s['close_esc'] = True
-                                s['sent'] = time.monotonic()
-                                before = shot_name(win['name'], 'close-retry-before')
-                                retry_img.save(args.output/before)
-                                x, y, w, h = win['rect']
-                                px, py = cfg.get('panel_close', [.907, .122])
-                                tx, ty = round(x+w*px), round(y+h*py)
-                                event(window=win['name'], intent='close-retry', before=before)
-                                await call('click', win_device(win), x=tx, y=ty,
-                                           humanize=False, button='right')
-                                event(window=win['name'], sent='close-retry')
-                            else:
-                                event(window=win['name'], action_aborted='close-retry',
-                                      reason='state changed on recheck',
-                                      observed=retry_obs['state'])
+                            with input_transaction(win_device(win), shared) as acquired:
+                                if acquired:
+                                    # Re-observe immediately before the retry; the first right-click may
+                                    # already have closed the panel between regular polls.
+                                    retry_img = await capture(win)
+                                    retry_obs, _ = await asyncio.to_thread(
+                                        recognize, retry_img, win['room_keyword'],
+                                        win_slots[i], None, False, win_bands[i])
+                                    if retry_obs['state'] == 'panel':
+                                        s['close_esc'] = True
+                                        s['sent'] = time.monotonic()
+                                        before = shot_name(win['name'], 'close-retry-before')
+                                        retry_img.save(args.output/before)
+                                        x, y, w, h = win['rect']
+                                        px, py = cfg.get('panel_close', [.907, .122])
+                                        tx, ty = round(x+w*px), round(y+h*py)
+                                        event(window=win['name'], intent='close-retry', before=before)
+                                        await call('click', win_device(win), x=tx, y=ty,
+                                                   humanize=False, button='right')
+                                        event(window=win['name'], sent='close-retry')
+                                    else:
+                                        event(window=win['name'], action_aborted='close-retry',
+                                              reason='state changed on recheck',
+                                              observed=retry_obs['state'])
                         if s.get('active') and obs['state'] == 'battle' and obs['source'] != 'local_battle_anchors':
                             anchors[i].learn(img)
                         if obs['state'] in ('room', 'ready', 'result', 'panel', 'kickwarn'):
@@ -515,28 +526,30 @@ async def run(args):
                             entry['frame'] = frame
                         timeline(entry)
                         if action and args.execute:
-                            # Recheck the target immediately before any input, after other window work.
-                            check_img = await capture(win)
-                            check, _ = await asyncio.to_thread(recognize, check_img, win['room_keyword'], win_slots[i], None, False, win_bands[i])
-                            if check['state'] != obs['state']:
-                                event(window=win['name'], action_aborted=action, reason='state changed on recheck')
-                            else:
-                                if time.monotonic()-started > 10:
-                                    raise RuntimeError('Observation loop too slow for bounded input')
-                                before = shot_name(win['name'], action+'-before')
-                                check_img.save(args.output/before)
-                                x, y, w, h = win['rect']
-                                if action in ('match', 'rematch'):
-                                    b = check['button']
-                                    px, py = b['x']+b['w']/2, b['y']+b['h']/2
-                                else:
-                                    px, py = cfg.get('panel_close', [.907, .122])
-                                button = 'right' if action == 'close' else 'left'
-                                s.update(pending=action, sent=time.monotonic())
-                                persist()
-                                event(window=win['name'], intent=action, before=before)
-                                await call('click', win_device(win), x=round(x+w*px), y=round(y+h*py), humanize=False, button=button)
-                                event(window=win['name'], sent=action)
+                            with input_transaction(win_device(win), shared) as acquired:
+                                if acquired:
+                                    # Recheck the target immediately before any input, after other window work.
+                                    check_img = await capture(win)
+                                    check, _ = await asyncio.to_thread(recognize, check_img, win['room_keyword'], win_slots[i], None, False, win_bands[i])
+                                    if check['state'] != obs['state']:
+                                        event(window=win['name'], action_aborted=action, reason='state changed on recheck')
+                                    else:
+                                        if time.monotonic()-started > 10:
+                                            raise RuntimeError('Observation loop too slow for bounded input')
+                                        before = shot_name(win['name'], action+'-before')
+                                        check_img.save(args.output/before)
+                                        x, y, w, h = win['rect']
+                                        if action in ('match', 'rematch'):
+                                            b = check['button']
+                                            px, py = b['x']+b['w']/2, b['y']+b['h']/2
+                                        else:
+                                            px, py = cfg.get('panel_close', [.907, .122])
+                                        button = 'right' if action == 'close' else 'left'
+                                        s.update(pending=action, sent=time.monotonic())
+                                        persist()
+                                        event(window=win['name'], intent=action, before=before)
+                                        await call('click', win_device(win), x=round(x+w*px), y=round(y+h*py), humanize=False, button=button)
+                                        event(window=win['name'], sent=action)
                         persist()
                     summary['loop_seconds'] = round(time.monotonic()-started, 3)
                     if summary['loop_seconds'] > 10:
@@ -555,7 +568,8 @@ async def run(args):
         persist()
         if viewer_proc and viewer_proc.poll() is None:
             viewer_proc.terminate()
-        lock.close()
+        for lock in locks:
+            lock.close()
     print(json.dumps(summary, ensure_ascii=False))
     return 1 if summary['status'] == 'paused' else 0
 

@@ -7,15 +7,19 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 import unittest
+from unittest import mock
 
 from PIL import Image
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
-from menpai import (MENU_OPTS, TASK_BOX, MenpaiWorkflow, OCCLUSION_MASK, battle_hits,
-                    bookkeep, build_screens, build_workflow, clamp_box, mask_strips,
-                    occlusion_summary, occlusion_violations, point_in_strips, task_n_of,
-                    validate, StaleFrame, require_fresh_frame, hold_for_frame,
-                    resume_after_frame)
+import menpai
+from menpai import (MENU_HEAD, MENU_OPTS, OCCLUSION_MASK, TASK_BOX, TOP_BAR,
+                    MenpaiWorkflow, recognize, build_screens, build_workflow,
+                    battle_hits, bookkeep, clamp_box, hold_for_frame,
+                    hold_for_vision, mask_strips, nodes_for_state,
+                    occlusion_summary, occlusion_violations, point_in_strips,
+                    resume_after_frame, resume_after_vision, task_n_of,
+                    validate, StaleFrame, require_fresh_frame)
 
 
 def item(text, x, y, score=.9):
@@ -104,6 +108,119 @@ class Classify(unittest.TestCase):
         # 取消 vetoes normal (misclicking the activity button mid-battle)
         items = top_bar() + [item('取消', .94, .95)]
         self.assertEqual(wf().classify(items), 'battle')
+
+
+class Recognize(unittest.TestCase):
+    """recognize() band cascade with the OCR engine patched out (offline)."""
+
+    def test_top_bar_1x_whiff_recovers_at_2x(self):
+        # 2026-11-16 live: Apple Vision read nothing off a perfectly legible
+        # top strip at 1x. Without the @2x retry the items lack every anchor
+        # label and the startup alignment guard pauses an aligned window on
+        # its very first frame.
+        calls = []
+
+        def fake_region_ocr(img, box, scale=1):
+            calls.append((box, scale))
+            if box == TOP_BAR:
+                return top_bar() if scale == 2 else []
+            if box == MENU_HEAD:
+                return [item('请选择要做的事', .74, .47)]
+            if box == MENU_OPTS:
+                return [item('活动说明', .78, .55), item('门派乱斗', .78, .63),
+                        item('门派闯关', .78, .71)]
+            return []
+
+        with mock.patch.object(menpai, 'region_ocr', fake_region_ocr):
+            obs, items = recognize(Image.new('RGB', (320, 240)), wf())
+        self.assertEqual(obs['state'], 'messenger_menu')
+        self.assertIn((TOP_BAR, 2), calls)
+        # the anchor guard's raw material is present in the merged items
+        self.assertTrue(any('指引' in it['text'] for it in items))
+
+    def test_top_bar_partial_whiff_recovers_at_2x(self):
+        # 2026-11-16 21:00 live: 1x read clock/city/coords but garbled the
+        # whole button row — items non-empty, anchor labels absent. The
+        # retry must key on the missing labels, not on empty items.
+        calls = []
+
+        def fake_region_ocr(img, box, scale=1):
+            calls.append((box, scale))
+            if box == TOP_BAR:
+                if scale == 1:
+                    return [item('21:00', .07, .00, .3), item('长安城', .11, .03),
+                            item('子时（160.112）', .07, .07, .5)]
+                return top_bar() + [item('长安城', .11, .03)]
+            if box == MENU_HEAD:
+                return [item('请选择要做的事', .74, .47)]
+            if box == MENU_OPTS:
+                return [item('门派闯关', .78, .71)]
+            return []
+
+        with mock.patch.object(menpai, 'region_ocr', fake_region_ocr):
+            obs, items = recognize(Image.new('RGB', (320, 240)), wf())
+        self.assertEqual(obs['state'], 'messenger_menu')
+        self.assertIn((TOP_BAR, 2), calls)
+        self.assertTrue(any('活动' in it['text'] for it in items))
+
+    def test_active_anchor_hit_skips_ocr(self):
+        # 2026-11-16: every Vision request compiles an ANE program and the
+        # engine exhausts under sustained load; battle maintenance must be
+        # pixel-only when the anchors still match.
+        calls = []
+
+        def fail_region_ocr(img, box, scale=1):
+            calls.append(box)
+            raise AssertionError('OCR reached during anchor-maintained battle')
+
+        anchors = mock.Mock()
+        anchors.matches.return_value = True
+        with mock.patch.object(menpai, 'region_ocr', fail_region_ocr):
+            obs, items = recognize(Image.new('RGB', (320, 240)), wf(),
+                                   anchors=anchors, active=True)
+        self.assertEqual(obs['state'], 'battle')
+        self.assertEqual(obs['source'], 'local_battle_anchors')
+        self.assertEqual(items, [])
+        self.assertEqual(calls, [])
+
+    def test_active_anchor_miss_falls_back_to_ocr(self):
+        calls = []
+
+        def fake_region_ocr(img, box, scale=1):
+            calls.append((box, scale))
+            if box == TOP_BAR:
+                return top_bar()
+            if box == MENU_HEAD:
+                return [item('请选择要做的事', .74, .47)]
+            if box == MENU_OPTS:
+                return [item('门派闯关', .78, .71)]
+            return []
+
+        anchors = mock.Mock()
+        anchors.matches.return_value = False
+        with mock.patch.object(menpai, 'region_ocr', fake_region_ocr):
+            obs, items = recognize(Image.new('RGB', (320, 240)), wf(),
+                                   anchors=anchors, active=True)
+        self.assertEqual(obs['state'], 'messenger_menu')
+        self.assertIn((TOP_BAR, 1), calls)
+
+    def test_top_bar_1x_hit_skips_2x(self):
+        calls = []
+
+        def fake_region_ocr(img, box, scale=1):
+            calls.append((box, scale))
+            if box == TOP_BAR:
+                return top_bar()
+            if box == MENU_HEAD:
+                return [item('请选择要做的事', .74, .47)]
+            if box == MENU_OPTS:
+                return [item('门派乱斗', .78, .63)]
+            return []
+
+        with mock.patch.object(menpai, 'region_ocr', fake_region_ocr):
+            obs, items = recognize(Image.new('RGB', (320, 240)), wf())
+        self.assertNotIn((TOP_BAR, 2), calls)
+        self.assertTrue(any('排行' in it['text'] for it in items))
 
 
 class TaskCounter(unittest.TestCase):
@@ -270,6 +387,17 @@ class Nodes(unittest.TestCase):
         self.assertEqual(w.nodes_for('battle'), [])
         self.assertEqual(w.nodes_for('unknown'), [])
 
+    def test_post_battle_normal_has_no_nodes(self):
+        # Post-battle bare map belongs to the end-grace observation;
+        # open_activity would navigate away and break both the next-task
+        # takeover and the end detection (2026-11-16 live7).
+        w = wf()
+        self.assertEqual(nodes_for_state(w, dict(battle_seen=True), 'normal'), [])
+        # pre-claim start path keeps the activity entry
+        self.assertTrue(nodes_for_state(w, dict(battle_seen=False), 'normal'))
+        # non-normal screens are unaffected
+        self.assertTrue(nodes_for_state(w, dict(battle_seen=True), 'task_protector'))
+
     def test_action_timeouts_are_capped_at_20_seconds(self):
         w = build_workflow(CFG)
         self.assertTrue(w.nodes)
@@ -349,6 +477,24 @@ class FrameFreshness(unittest.TestCase):
         self.assertEqual(s['sent'], 20)
         self.assertNotIn('warning', s)
         self.assertNotIn('frame_wait_since', s)
+
+    def test_vision_outage_is_not_transport_stale(self):
+        # 2026-11-16 live3: OCR outage was reported through hold_for_frame
+        # as state=stale/source=transport — a false 'no new decoded frame'
+        # claim for a frame that had just passed the freshness check. The
+        # two waits must stay distinct states.
+        s = dict(pending='enter_fight', sent=10, done_since=12)
+        hold_for_vision(s, 15)
+        self.assertEqual(s['observation']['state'], 'vision_outage')
+        self.assertEqual(s['observation']['source'], 'ocr')
+        self.assertNotIn('frame_wait_since', s)
+        self.assertEqual(s['vision_wait_since'], 15)
+        self.assertEqual(s['pending'], 'enter_fight')
+        self.assertNotIn('done_since', s)
+        resume_after_vision(s, 25)
+        self.assertEqual(s['sent'], 20)
+        self.assertNotIn('warning', s)
+        self.assertNotIn('vision_wait_since', s)
 
 
 if __name__ == '__main__':

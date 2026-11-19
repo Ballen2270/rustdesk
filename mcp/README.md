@@ -39,8 +39,29 @@ cargo build --release --bin bridge     # 产物 target/release/bridge
 
 ```sh
 conda create -n rustdesk-mcp python=3.12 -y
-conda run -n rustdesk-mcp pip install -r mcp/requirements.txt   # mcp>=2.0 + pillow
+conda run -n rustdesk-mcp python -m pip install -r mcp/requirements.txt
 ```
+
+从仓库根目录执行。已有 `rustdesk-mcp` 环境可直接安装依赖。用下列命令取得解释器路径，将它填入 `.mcp.json` 的 `mcpServers.rustdesk.command`。
+
+```sh
+conda run -n rustdesk-mcp python -c "import sys; print(sys.executable)"
+```
+
+#### Apple Silicon 的副本 OCR
+
+副本脚本默认使用 **RapidOCRLite Metal · PP-OCRv6 Small**。在同一个 Conda 环境里安装固定版本的依赖。安装包名为 `rapidocrlite`，Python 模块名为 `rapidocr`。
+
+```sh
+conda run -n rustdesk-mcp python -m pip install -r mcp/skills/rustdesk-fuben/requirements-ocr.txt
+conda run -n rustdesk-mcp python -c "import platform, rapidocr; from importlib.metadata import version; print(platform.machine(), version('rapidocrlite'), rapidocr.__file__)"
+conda run -n rustdesk-mcp python mcp/skills/rustdesk-fuben/scripts/fuben.py inspect \
+  --image mcp/skills/rustdesk-fuben/references/screens/4.png --rect 0,25,769,572
+```
+
+Apple Silicon 上的解释器应显示 `arm64`。首次识别可能下载检测模型、识别模型和字典，默认放在该环境的 `lib/python3.12/site-packages/rapidocr/models/`。后续识别使用本机模型，同一 worker 在进程内复用 OCR 实例。第三条命令只读取仓库截图，也会检查 Metal 是否实际激活。
+
+需要复查 Apple Vision 时，在运行命令前设置 `RUSTDESK_OCR_BACKEND=vision`。测试脚本和其他活动若需显式选用 Metal，可设置 `RUSTDESK_OCR_BACKEND=rapidocrlite-metal`。单次设置仅作用于该命令及其子进程。
 
 ### 3. 连接配置
 

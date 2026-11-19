@@ -13,6 +13,8 @@ description: 使用 RustDesk MCP 在 pc1 窗口中自动完成梦幻西游"秘�
 
 统一窗口清单、队长/账号选择和跨设备启动见 [统一启动](../STARTUP.md)。优先使用生成的目标配置；不含 `window_selection` 的旧配置仍按下述方式校准。不要为窗口位置、设备或轮数变化修改活动脚本。
 
+**每个账号可以单独启动 worker。** 每份配置启用 `shared_device: true`，仅填本 worker 的窗口，使用独立输出目录和观察台端口。 最后一个 worker 退出后，网关自动回收其持有的连接。启动和空闲断开规则见 [同设备多 worker](../STARTUP.md#同设备多-worker)。
+
 **每次启动第一件事：重新截图核对客户端位置（无需询问，直接做）。** 窗口位置会变，绝不沿用上一次的配置矩形——先抓每台设备全屏，确认每个配置窗口矩形内确实是游戏客户端（顶栏 活动/排行 按钮可见），不符就重新校准再启动。runner 侧有同款机械守卫：首帧不是正常界面会停机并把全屏截图存为运行目录的 `misaligned-<device>.png`，用它重新校准。
 
 设计、安装或校准不等于开始挑战。用户明确说开始/试跑后才运行 `--execute`。用户指定轮数时遵从；否则默认配置的 rounds（每日次数有限，先确认剩余次数）。
@@ -34,7 +36,7 @@ description: 使用 RustDesk MCP 在 pc1 窗口中自动完成梦幻西游"秘�
 - 首次观察必须是"正常界面"，否则暂停——拒绝半路接管进行中的流程。
 - 未知画面持续 20 秒记录 warning 并禁输入，继续本地观察；识别恢复自动接续。
 - 鼠标输入串行；脚本锁仅约束本 skill 实例（每设备一把），拦不住外部工具。禁止另一个 agent/MCP 会话同时输入同一设备。
-- 用户说停止：在运行目录创建 STOP 文件，确认 state.json status 变为 stopped/stopped-ish；必要时对本脚本 PID 发 SIGTERM，不杀 bridge。
+- 用户说停止：在运行目录创建 STOP 文件，确认 state.json status 变为 stopped/stopped-ish；必要时对本脚本 PID 发 SIGTERM。
 
 运行期间读取 state.json / events.jsonl / timeline.jsonl 及时报告每窗口进度（轮数、当前关卡、状态来源）；可用 viewer 网页观察台（与剑会共用，`--viewer` 拉起，端口默认 8789）。识别未知、掉线、布局变化或耗时过长时检查 latest-*.png，必要时暂停。不要让模型自行承担每秒轮询。
 

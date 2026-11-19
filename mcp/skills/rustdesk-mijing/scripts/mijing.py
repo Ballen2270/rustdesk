@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import fcntl
 import io
 import json
 import math
@@ -30,8 +29,9 @@ from PIL import Image
 sys.path.append(str(Path(__file__).resolve().parents[2]))  # mcp/skills, for _framework
 from _framework.artifacts import event_logger, save, shot_name
 from _framework.humanize import ClickPlanner, ScrollPlanner
-from _framework.session import load_spec, lease_keeper, make_call, open_session
+from _framework.session import worker_connections, load_spec, lease_keeper, make_call, open_session
 from _framework.vision import BattleAnchors, ocr, region_ocr
+from _framework.worker_locks import device_locks, input_transaction, require_gateways, reserve_window, validate_shared
 from _framework.window_targets import locate_targets
 from _framework.workflow import (ClickEntry, ClickPoint, ClickText, Node, Screen, Workflow,
                                  find_row_button, find_text, level_of)
@@ -280,11 +280,10 @@ async def run(args):
     repo = args.repo.resolve()
     spec = load_spec(args.mcp_spec, repo)
     devices = sorted({w.get('device', cfg['device']) for w in cfg['windows']})
-    locks = []
-    for dev in devices:
-        lock = open(f'/private/tmp/rustdesk-mijing-{dev}.lock', 'a')
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        locks.append(lock)
+    shared = validate_shared(cfg)
+    if shared:
+        require_gateways(spec, repo, devices)
+    locks = device_locks(devices, shared)
     args.output.mkdir(parents=True, exist_ok=False)
     viewer_proc = None
     viewer_py = resolve_viewer()
@@ -432,9 +431,12 @@ async def run(args):
 
     loop_budget = max(10.0, 7.0*len(cfg['windows']))
     try:
-        async with open_session(spec, repo, {'RUSTDESK_SCREENSHOT_DIR': ''}) as session:
+        async with worker_connections(spec, repo, devices), open_session(spec, repo, {'RUSTDESK_SCREENSHOT_DIR': ''}) as session:
             call = make_call(session, stopping)
             await locate_targets(cfg, call, args.output, 'mijing')
+            if shared:
+                for win in cfg['windows']:
+                    locks.append(reserve_window(win.get('device', cfg['device']), win['rect']))
             keep = lease_keeper(call, devices)
             summary['status'] = 'running'
             loop_index = 0
@@ -500,7 +502,9 @@ async def run(args):
                         if (not s.get('paused') and not s.get('pending')
                                 and obs['state'] != 'unknown' and s['count'] < rounds
                                 and s.get('initialized') and candidates):
-                            action = await execute_node(candidates[0], win, s, obs)
+                            with input_transaction(win_device(win), shared) as acquired:
+                                if acquired:
+                                    action = await execute_node(candidates[0], win, s, obs)
                     elif candidates:
                         action = candidates[0].id
 

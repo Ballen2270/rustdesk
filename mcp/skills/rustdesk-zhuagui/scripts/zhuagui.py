@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import fcntl
-import hashlib
 import io
 import json
 import math
@@ -26,8 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from _framework.artifacts import event_logger, save, shot_name
 from _framework.humanize import ClickPlanner, ScrollPlanner
 from _framework.ocr_cache import RegionOCRCache
-from _framework.session import load_spec, lease_keeper, make_call, open_session
+from _framework.session import worker_connections, load_spec, lease_keeper, make_call, open_session
 from _framework.vision import BattleAnchors, ocr, region_ocr, text_hits
+from _framework.worker_locks import device_locks, input_transaction, require_gateways, reserve_window, validate_shared
 from _framework.window_targets import locate_targets
 from _framework.window_geometry import measure_band_windows, measure_title_windows
 from _framework.workflow import (ClickEntry, ClickPoint, ClickText, Node,
@@ -92,6 +91,13 @@ def row_button(items):
             and lane[0] <= it['x']+it['w']/2 <= lane[1]
             and abs(it['y']+it['h']/2-cy) < .065]
     return entry, unique_text(hits, '参加', LIST)
+
+
+def entry_scroll_delta(items, planned_delta):
+    if row_button(items)[1] is not None:
+        return 0
+    # A partially visible row can show its title before its button.
+    return 1 if find_text(items, '捉鬼任务', LIST) else planned_delta
 
 
 def battle_hits(items):
@@ -482,6 +488,7 @@ def advance(s, obs, now, wf, cfg, execute=True, rng=None):
                 s.pop('continuing', None)
             if pending == 'select_daily':
                 s['daily_selected'] = True
+                s.pop('entry_attempts', None)
             if pending == 'claim_task':
                 # The claim leaves the NPC dialog up; it must be dismissed
                 # before the task-panel click will start navigation.
@@ -679,6 +686,10 @@ def validate(cfg, override=0):
         val = cfg.get(key, default)
         if type(val) not in (float, int) or not math.isfinite(val) or val <= 0:
             raise ValueError('Invalid '+key)
+    if 'loop_budget_seconds' in cfg:
+        budget = cfg['loop_budget_seconds']
+        if type(budget) not in (int, float) or not max(10, 7*len(windows)) <= budget <= 60:
+            raise ValueError('loop_budget_seconds must be between the default budget and 60')
     if type(cfg.get('max_scrolls', 8)) is not int or not 2 <= cfg.get('max_scrolls', 8) <= 20:
         raise ValueError('max_scrolls must be 2..20')
     return plans
@@ -687,42 +698,16 @@ def validate(cfg, override=0):
 async def run(args):
     cfg = json.loads(args.config.read_text())
     plans = validate(cfg, args.rounds)
+    loop_budget = cfg.get('loop_budget_seconds', max(10, 7*len(plans)))
     wf = build_workflow(cfg)
     spec = load_spec(args.mcp_spec, args.repo.resolve())
     devices = sorted({w.get('device', cfg.get('device')) for w in cfg['windows']})
-    locks = []
-    # Acquire both shared and legacy activity locks; older runners use separate names.
-    lock_devs = set(devices)
-    shared_device = bool(cfg.get('shared_device'))
-    try:
-        for dev in sorted(lock_devs):
-            mode = fcntl.LOCK_SH if shared_device else fcntl.LOCK_EX
-            for tag in ('device', 'jianhui', 'menpai', 'mijing', 'zhuagui'):
-                lock = open(f'/private/tmp/rustdesk-{tag}-{dev}.lock', 'a')
-                locks.append(lock)
-                fcntl.flock(lock, mode | fcntl.LOCK_NB)
-        if shared_device:
-            # Concurrent per-window runners on one machine: the shared device
-            # locks keep other activities out, the exclusive per-window lock
-            # keeps two runners off the same client, and the device gateway
-            # serializes every input across processes. The lock key is the
-            # stable target identity (inventory id, else identity text):
-            # build_config names every single-target window 'target-1', so
-            # two one-window configs on one device must not collide on it.
-            for win in cfg['windows']:
-                dev = win.get('device', cfg.get('device'))
-                key = win.get('inventory_id')
-                if not key:
-                    identity = (win.get('identity_text') or '').strip()
-                    key = (hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
-                           if identity else win.get('name', 'window'))
-                lock = open(f'/private/tmp/rustdesk-window-{dev}-{key}.lock', 'a')
-                locks.append(lock)
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except Exception:
-        for lock in locks:
-            lock.close()
-        raise
+    shared = validate_shared(cfg)
+    if shared:
+        require_gateways(spec, args.repo.resolve(), devices)
+        if cfg.get('autocal', True):
+            raise ValueError('Shared workers require autocal:false')
+    locks = device_locks(devices, shared)
     args.output.mkdir(parents=True, exist_ok=False)
     states = [make_state(*plan) for plan in plans]
     anchors = [BattleAnchors() for _ in states]
@@ -854,7 +839,7 @@ async def run(args):
         persist()
 
     rng = random.Random(cfg.get('rng_seed'))
-    planner, scroller = ClickPlanner(rng), ScrollPlanner(rng, segments=(2, 3), notches=(1, 2))
+    planner, scroller = ClickPlanner(rng), ScrollPlanner(rng, segments=(2, 3), notches=(2, 3))
 
     async def execute_node(action, win, s, obs, cache):
         node = wf.nodes[action]
@@ -877,17 +862,15 @@ async def run(args):
                 event(window=win['name'], action_aborted=action, reason='task changed or already moving')
                 return
         if action == 'join_entry':
-            entry, item = row_button(items)
+            _, item = row_button(items)
             if item is None:
-                if entry is not None or find_text(items, '捉鬼任务', LIST) is not None:
-                    s['paused'] = 'entry has no unique same-row participate button'
-                    return
-                # First sweep up, then down; bounded, each scroll rechecks the panel.
+                # Start down from the daily list, then backtrack if needed.
                 attempt = s.get('entry_attempts', 0)
                 if attempt >= cfg.get('max_scrolls', 8):
                     s['paused'] = 'ghost activity not found after bounded up/down search'
                     return
-                direction = -1 if attempt < cfg.get('max_scrolls', 8)//2 else 1
+                direction = 1 if attempt < cfg.get('max_scrolls', 8)//2 else -1
+                direction = entry_scroll_delta(items, direction)
                 s['entry_attempts'] = attempt+1
                 before = shot_name(win['name'], 'scroll-before')
                 image.save(args.output/before)
@@ -897,14 +880,19 @@ async def run(args):
                 box = tuple(cfg['activity_list_scroll'])
                 for px, py, dy, pause in scroller.segment((box[0]+box[2]/2, box[1]+box[3]/2), direction, (w, h)):
                     verify = await capture(win)
-                    verified, _ = await asyncio.to_thread(recognize, verify, wf, cache=cache)
+                    verified, visible_items = await asyncio.to_thread(recognize, verify, wf, cache=cache)
                     if verified['state'] != 'activity_panel':
                         return
+                    delta = entry_scroll_delta(visible_items, dy)
+                    if not delta:
+                        return
                     verify.save(args.output/shot_name(win['name'], 'scroll-before'))
-                    await call('scroll', dev_of(win), x=x0+px, y=y0+py, dy=dy)
+                    await call('scroll', dev_of(win), x=x0+px, y=y0+py, dy=delta)
                     after = await capture(win)
                     after.save(args.output/shot_name(win['name'], 'scroll-after'))
                     await asyncio.sleep(pause)
+                    if delta == 1:
+                        return
                 return
         else:
             item = (None if isinstance(node.act, ClickPoint)
@@ -985,9 +973,12 @@ async def run(args):
         if all(s['target'] == 0 for s in states):
             summary['status'] = 'complete'
         else:
-            async with open_session(spec, args.repo.resolve(), {'RUSTDESK_SCREENSHOT_DIR': ''}) as session:
+            async with worker_connections(spec, args.repo.resolve(), devices), open_session(spec, args.repo.resolve(), {'RUSTDESK_SCREENSHOT_DIR': ''}) as session:
                 call = make_call(session, stopping)
                 await locate_targets(cfg, call, args.output, 'zhuagui')
+                if shared:
+                    win = cfg['windows'][0]
+                    locks.append(reserve_window(win.get('device', cfg['device']), win['rect']))
                 keep = lease_keeper(call, devices)
                 if cfg.get('autocal', True):
                     await autocalibrate()  # windows are re-located before any input
@@ -1056,7 +1047,9 @@ async def run(args):
                                       continue_delay=s.get('continue_delay'))
                             persist()
                             if args.execute and action and s.get('anchored'):
-                                await execute_node(action, win, s, obs, caches[i])
+                                with input_transaction(dev_of(win), shared) as acquired:
+                                    if acquired:
+                                        await execute_node(action, win, s, obs, caches[i])
                             save(args.output/f"recognition-{win['name']}.json", dict(observation=obs, items=items))
                             with (args.output/'timeline.jsonl').open('a') as f:
                                 f.write(json.dumps(dict(time=time.time(), window=win['name'], **obs,
@@ -1080,7 +1073,7 @@ async def run(args):
                             event(window=win['name'], error=str(exc), pending=s.get('pending'))
                         persist()
                     summary['loop_seconds'] = round(time.monotonic()-started, 3)
-                    if summary['loop_seconds'] > max(10, 7*len(states)):
+                    if summary['loop_seconds'] > loop_budget:
                         raise RuntimeError('Loop exceeded observation budget; inspect latency')
                     if all(s.get('paused') or s['count'] >= s['target'] for s in states):
                         summary['status'] = 'complete' if all(s['count'] >= s['target'] for s in states) else 'paused'

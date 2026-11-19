@@ -43,7 +43,7 @@ python mcp/skills/_framework/window_targets.py select \
 
 名字替换为截图中实际可读的完整 OCR 文本。`--target` 与 `--identity` 按顺序配对。模板第一窗的轮数、双倍预算等计划分配给第一个目标，第二窗分配给第二个目标；生成后核对每账号的计划，换队长时不能沿用错误点数。
 
-抓鬼、副本、门派最多两个队长。副本的 `members` 单独保留，表示扫描准备弹窗的设备。剑会仍为两个房主，`--identity` 使用完整房间标题，自动生成 `room_keyword`；select 会从扫描裁剪图自动测每窗 `ready_slots`（锚定成员"准备"按钮，缺席队员按名字行位置侧别仲裁；不足三个按钮或两侧歧义时保留模板值，由 runner 首帧 misaligned 守卫兜底）。同房多客户端布局（全队客户端渲染同一房间场景）身份不唯一，select 检测到重复即自动写 `window_selection:false` 走固定矩形启动，无需手工改配置。
+抓鬼、副本、门派最多两个队长。副本的 `members` 单独保留，表示扫描准备弹窗的设备。剑会默认配置两个房主，`--identity` 使用完整房间标题，自动生成 `room_keyword`；select 会从扫描裁剪图自动测每窗 `ready_slots`（锚定成员"准备"按钮，缺席队员按名字行位置侧别仲裁；不足三个按钮或两侧歧义时保留模板值，由 runner 首帧 misaligned 守卫兜底）。同房多客户端布局（全队客户端渲染同一房间场景）身份不唯一，select 检测到重复即自动写 `window_selection:false` 走固定矩形启动，无需手工改配置。
 
 秘境可重复 `--target` 选择所有要跑的窗口，省略 `--identity`；此时只绑定本次位置，布局变化必须重新扫描选择。提供角色身份后则可跨启动按身份重新匹配。
 
@@ -62,3 +62,12 @@ python mcp/skills/_framework/window_targets.py select \
 启动后不移动窗口；此次不重写运行中的漂移处理。STOP、pending、计数、战斗锚点、未知画面禁输入和输入前复核保持各活动原逻辑。制作与离线验证不授权真机执行。
 
 验证结果、已知失败和回归面见 [启动验证](STARTUP-VALIDATION.md)。
+
+## 同设备多 worker
+
+每台设备在 `mcp/devices.toml` 只配置一个 `gateway_port`。同设备的 worker 共用 RustDesk 连接和解码帧。用 `select --shared-device` 从单个目标生成 worker 配置。窗口锁按校验后的内容矩形判断重叠。设备输入锁覆盖重新截图、鼠标移动、点击或分段滚动，避免整段操作交错。
+
+- 抓鬼、副本、门派、秘境和剑会都支持按窗口开 worker。每份配置只填自己的窗口，设置 `shared_device: true`，给每个进程分配独立的输出目录与 `--viewer-port`。抓鬼和副本还须设置 `autocal: false`，并用新截图校验矩形或使用现有的目标选择功能。
+- 剑会每个房主可单独运行，继续使用该房间自己的关键词与准备槽。副本每个队长各开一个 worker，`members` 填实际涉及的设备。队员准备与其他输入按设备串行。
+- 交接前核对已完成数、剩余目标和未确认输入。用对应目录下的 `STOP` 停单个 worker。设备上还有 worker 时保留网关，最后一个退出后自动回收网关及其持有的 bridge。
+- 网关以最后一次键鼠输入为准，连续 10 分钟无输入就断开其持有的连接。截图、状态轮询和 `keep_alive` 均不续这项计时。需要继续时，用 `restart_bridge` 恢复连接并重新核对窗口。游戏客户端继续在远端运行。

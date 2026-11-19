@@ -419,7 +419,9 @@ def _measure_ready_slots(crop):
 def build_config(template, inventory_paths, targets, identities, activity):
     if activity not in ACTIVITIES:
         raise ValueError('Unknown activity')
-    if (activity == 'jianhui' and len(targets) != 2
+    shared = template.get('shared_device', False)
+    if (shared and len(targets) != 1
+            or activity == 'jianhui' and not shared and len(targets) != 2
             or activity in ('zhuagui', 'fuben', 'menpai') and not 1 <= len(targets) <= 2
             or activity == 'mijing' and not targets):
         raise ValueError('Invalid number of selected windows for '+activity)
@@ -473,6 +475,10 @@ def build_config(template, inventory_paths, targets, identities, activity):
                                  else True),
                target_activity=activity)
     cfg.setdefault('device', windows[0]['device'])
+    if shared:
+        cfg['autocal'] = False
+        if 'initial_counts' in cfg:
+            cfg['initial_counts'] = cfg['initial_counts'][:1]
     if activity == 'jianhui':
         cfg['device'] = 'pc1'  # the existing jianhui validator requires this default
     return cfg
@@ -896,6 +902,7 @@ def main():
     select.add_argument('--activity', choices=ACTIVITIES, required=True)
     select.add_argument('--target', action='append', required=True, help='device:window-id, in plan order')
     select.add_argument('--identity', action='append', default=[], help='exact visible OCR text, in target order; optional for mijing')
+    select.add_argument('--shared-device', action='store_true', help='Create a single-window worker config')
     select.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     if args.command == 'scan':
@@ -914,8 +921,10 @@ def main():
         args.output.mkdir(parents=True, exist_ok=False)
         save_candidates(inventory, image, args.output)
     else:
-        cfg = build_config(json.loads(args.template.read_text()), args.inventory,
-                           args.target, args.identity, args.activity)
+        template = json.loads(args.template.read_text())
+        if args.shared_device:
+            template['shared_device'] = True
+        cfg = build_config(template, args.inventory, args.target, args.identity, args.activity)
         with args.output.open('x', encoding='utf-8') as output:
             json.dump(cfg, output, ensure_ascii=False, indent=2)
 

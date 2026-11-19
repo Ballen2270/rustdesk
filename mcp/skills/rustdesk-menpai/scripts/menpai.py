@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import fcntl
 import io
 import json
 import math
@@ -30,14 +29,16 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 
 from PIL import Image
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))  # mcp/skills, for _framework
 from _framework.artifacts import event_logger, save, shot_name
 from _framework.humanize import ClickPlanner, ScrollPlanner
-from _framework.session import load_spec, lease_keeper, make_call, open_session
-from _framework.vision import BattleAnchors, ocr, region_ocr
+from _framework.session import worker_connections, load_spec, lease_keeper, make_call, open_session
+from _framework.vision import BattleAnchors, VisionUnavailable, ocr, region_ocr
+from _framework.worker_locks import device_locks, input_transaction, require_gateways, reserve_window, validate_shared
 from _framework.window_targets import covered_fraction, locate_targets
 from _framework.workflow import (ClickEntry, ClickPoint, ClickText, Node, Screen, Workflow,
                                  find_row_button, find_text)
@@ -64,6 +65,12 @@ ATTACK_BOX = (0.78, 0.80, 0.15, 0.2)
 START_GRACE = 20
 MAX_ACTION_TIMEOUT = 20.0
 MAX_ACTION_RETRIES = 2
+# Minimum seconds between two recognize() calls on the same window. The ANE
+# engine exhausts its stream slots under sustained ~1Hz×2 OCR (2026-11-16:
+# e5rt outages every ~3 min of OCR, each costing 1-6+ min of cooldown);
+# halving the cadence roughly halves the pressure. 2s is negligible against
+# 20s action-confirm windows and multi-minute battles.
+OCR_MIN_INTERVAL_S = 2.0
 
 # --- occlusion by neighbor clients (five clients cannot tile one screen
 # unobscured). Strips come from the startup inventory; recognition never
@@ -247,7 +254,25 @@ def recognize(img, wf, anchors=None, active=False):
     text, N/14 digits), activity rows at 2x, menu options at 2x, full-frame
     fallback, then anchors (maintain battle only)."""
     started = time.monotonic()
+    # Pixel-first battle maintenance: once a battle is confirmed, its fixed
+    # UI anchors decide "still fighting" with zero OCR. Every Vision request
+    # compiles an ANE program, and sustained request pressure exhausts the
+    # engine (2026-11-16: e5rt outages every ~3 min even at half rate);
+    # battles dominate the timeline, so this removes most requests. When the
+    # battle really ends the anchors stop matching and the OCR cascade below
+    # classifies the aftermath.
+    if active and anchors is not None and anchors.matches(img):
+        obs = dict(state='battle', source='local_battle_anchors', task_n=None,
+                   task_total=None, recognition_seconds=round(time.monotonic()-started, 4))
+        return obs, []
     items = region_ocr(img, TOP_BAR)
+    if not any(t in it['text'] for it in items for t in ('活动', '排行', '指引')):
+        # Apple Vision flaks on the busy top strip per frame — total whiffs
+        # (2026-11-16 20:47 live) and partial ones where clock/city read but
+        # the whole button row garbles (21:00 live). The @2x zoom recovers
+        # the anchor labels both classification and the startup alignment
+        # guard need; without them the guard pauses an aligned window.
+        items = region_ocr(img, TOP_BAR, 2)
     items += region_ocr(img, MENU_HEAD)
     items += region_ocr(img, MENU_OPTS)
     items += region_ocr(img, TASK_BOX)
@@ -279,6 +304,19 @@ def recognize(img, wf, anchors=None, active=False):
     obs = dict(state=state, source=source, task_n=task_n, task_total=task_total,
                recognition_seconds=round(time.monotonic()-started, 4))
     return obs, items
+
+
+def nodes_for_state(wf, s, state):
+    """Nodes allowed on this screen. A post-battle bare map (battle_seen)
+    belongs to the end-grace observation: the next protector entry or the
+    claim entry reappears on its own, and after end_grace seconds of neither
+    the activity is over. Clicking open_activity there navigates away from
+    the confirmable screen and breaks both paths — 2026-11-16 live7: both
+    windows ended paused on 'entry not found' this way. open_activity is
+    the PRE-claim start path only."""
+    if state == 'normal' and s.get('battle_seen'):
+        return []
+    return wf.nodes_for(state)
 
 
 def bookkeep(s, obs, now, cfg):
@@ -413,6 +451,27 @@ def resume_after_frame(s, now):
         s.pop('warning', None)
 
 
+def hold_for_vision(s, now):
+    """OCR engine down while the frame stream is FRESH. Must not reuse
+    hold_for_frame: that reports state=stale/source=transport — a false
+    'no new decoded frame' claim for a frame that just passed the freshness
+    check (2026-11-16 live3 showed fresh=true under that warning)."""
+    s.setdefault('vision_wait_since', now)
+    s['seen'] = 'vision_outage'
+    s['observation'] = dict(state='vision_outage', source='ocr')
+    s['warning'] = 'Vision engine outage; recognition paused, inputs withheld'
+    s.pop('done_since', None)
+
+
+def resume_after_vision(s, now):
+    since = s.pop('vision_wait_since', None)
+    if since is not None:
+        for key in ('sent', 'init_since', 'unknown_since'):
+            if key in s:
+                s[key] += now-since
+        s.pop('warning', None)
+
+
 async def run(args):
     cfg = json.loads(args.config.read_text())
     rounds = args.rounds if args.rounds > 0 else cfg.get('rounds', 20)
@@ -421,11 +480,10 @@ async def run(args):
     repo = args.repo.resolve()
     spec = load_spec(args.mcp_spec, repo)
     devices = sorted({w.get('device', cfg['device']) for w in cfg['windows']})
-    locks = []
-    for dev in devices:
-        lock = open(f'/private/tmp/rustdesk-menpai-{dev}.lock', 'a')
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        locks.append(lock)
+    shared = validate_shared(cfg)
+    if shared:
+        require_gateways(spec, repo, devices)
+    locks = device_locks(devices, shared)
     args.output.mkdir(parents=True, exist_ok=False)
     viewer_proc = None
     viewer_py = resolve_viewer()
@@ -613,9 +671,12 @@ async def run(args):
 
     loop_budget = max(10.0, 7.0*len(cfg['windows']))
     try:
-        async with open_session(spec, repo, {'RUSTDESK_SCREENSHOT_DIR': ''}) as session:
+        async with worker_connections(spec, repo, devices), open_session(spec, repo, {'RUSTDESK_SCREENSHOT_DIR': ''}) as session:
             call = make_call(session, stopping)
             await locate_targets(cfg, call, args.output, 'menpai')
+            if shared:
+                for win in cfg['windows']:
+                    locks.append(reserve_window(win.get('device', cfg['device']), win['rect']))
             occlusion = occlusion_summary(cfg)
             save(args.output/'occlusion.json', occlusion)
             for i, entry in enumerate(occlusion):
@@ -627,8 +688,20 @@ async def run(args):
                                  'panel or menu buttons; shift the overlapping client '
                                  'off those bands or re-tile before running')
             keep = lease_keeper(call, devices)
+            # Absorb the OCR engine cold start (lazy Quartz/Vision imports,
+            # model load) outside the loop budget: on a cold process the
+            # first in-loop recognition alone cost ~30s (2026-11-16 live) and
+            # tripped the first-loop budget before any state was tracked.
+            # An engine outage at startup is fine — the loop handler rides
+            # the cooldown; only a cold start needs absorbing here.
+            try:
+                await asyncio.to_thread(
+                    region_ocr, Image.new('RGB', (240, 120), (36, 36, 36)), (0, 0, 1, 1))
+            except VisionUnavailable:
+                pass
             summary['status'] = 'running'
             loop_index = 0
+            budget_warned = False
             while not stopping():
                 loop_index += 1
                 started = time.monotonic()
@@ -645,9 +718,32 @@ async def run(args):
                         hold_for_frame(s, time.monotonic())
                         continue
                     resume_after_frame(s, time.monotonic())
+                    now = time.monotonic()
+                    if now-s.get('last_recognized', 0.0) < OCR_MIN_INTERVAL_S:
+                        continue  # throttle OCR rate (ANE pressure); no state change
+                    s['last_recognized'] = now
                     img.save(args.output/f"latest-{win['name']}.png")
-                    obs, items = await asyncio.to_thread(
-                        recognize, img, wf, anchors[i], s.get('active', False))
+                    try:
+                        obs, items = await asyncio.to_thread(
+                            recognize, img, wf, anchors[i], s.get('active', False))
+                    except VisionUnavailable:
+                        # Engine-wide outage (e5rt): recognition is
+                        # unavailable, not wrong. Freeze pending timeouts,
+                        # send nothing, keep observing; the cooldown breaker
+                        # retries when it reopens. Distinct from a stale
+                        # frame — transport is fine (2026-11-16 live).
+                        if not s.get('vision_outage'):
+                            s['vision_outage'] = True
+                            event(window=win['name'], warning=(
+                                'Vision engine outage; recognition paused, '
+                                'inputs withheld during cooldown'))
+                        hold_for_vision(s, time.monotonic())
+                        continue
+                    if s.get('vision_wait_since') is not None:
+                        resume_after_vision(s, time.monotonic())
+                    if s.pop('vision_outage', None):
+                        event(window=win['name'],
+                              warning='Vision engine recovered; resuming')
                     now = time.monotonic()
                     if not s.get('initialized'):
                         if obs['state'] != 'unknown':
@@ -782,13 +878,15 @@ async def run(args):
 
                     # ---- pick and execute the workflow node ----
                     action = None
-                    candidates = wf.nodes_for(obs['state'])
+                    candidates = nodes_for_state(wf, s, obs['state'])
                     if args.execute:
                         if (not s.get('paused') and not s.get('ended') and not s.get('pending')
                                 and obs['state'] != 'unknown' and s['count'] < rounds
                                 and s.get('initialized') and candidates):
                             try:
-                                action = await execute_node(candidates[0], win, s, obs)
+                                with input_transaction(win_device(win), shared) as acquired:
+                                    if acquired:
+                                        action = await execute_node(candidates[0], win, s, obs)
                             except StaleFrame:
                                 hold_for_frame(s, time.monotonic())
                                 event(window=win['name'], action_aborted=candidates[0].id,
@@ -820,8 +918,21 @@ async def run(args):
                     save(args.output/f"recognition-{win['name']}.json",
                          dict(observation=obs, items=items, warning=s.get('warning')))
                 summary['loop_seconds'] = round(time.monotonic()-started, 3)
-                if summary['loop_seconds'] > loop_budget:
-                    raise RuntimeError('Loop exceeded budget; check recognition cost')
+                # Loop duration is a performance signal, NOT a business
+                # failure. Every real deadline (action confirmation, end
+                # grace, unknown grace) is owned by the state machine with
+                # timers frozen during waits. A slow-but-successful loop must
+                # not terminate the run: 2026-11-16 live5, the first
+                # recognition after an engine-outage cooldown took 21s in a
+                # 14s budget and the fuse killed both windows 20s after
+                # recovery. Record once for diagnostics instead.
+                if summary['loop_seconds'] > loop_budget and not budget_warned:
+                    budget_warned = True
+                    summary['loop_over_budget'] = True
+                    event(warning='loop over budget (recognition cost); '
+                                 'continuing — deadlines are state-owned',
+                          loop_seconds=summary['loop_seconds'],
+                          budget=loop_budget)
                 persist()
                 if all(s['count'] >= rounds or s.get('paused') or s.get('ended') for s in states):
                     summary['status'] = 'complete' if all(
@@ -831,8 +942,9 @@ async def run(args):
             if summary['status'] == 'running':
                 summary['status'] = 'stopped'
     except (Exception, BaseExceptionGroup) as exc:
-        summary.update(status='stopped' if stopping() else 'paused', error=str(exc))
-        event(error=str(exc))
+        summary.update(status='stopped' if stopping() else 'paused', error=str(exc),
+                       error_detail=traceback.format_exc())
+        event(error=str(exc), detail=traceback.format_exc())
     finally:
         persist()
         if viewer_proc and viewer_proc.poll() is None:

@@ -1,6 +1,6 @@
 # 本地脚本运行
 
-事实源是仓库 `mcp/skills/rustdesk-fuben/`。脚本复用同仓库 `_framework` 的 Apple Vision 区域 OCR、Pillow 战斗锚点、拟人输入规划、MCP 会话和产物写入。没有在线识别、在线模型或本地大语言模型依赖。解释器从仓库 `.mcp.json` 读取（当前 conda `rustdesk-mcp` 环境）。若沙箱内 Vision 调用失败，需在允许访问本机 Vision 的环境运行。
+事实源是仓库 `mcp/skills/rustdesk-fuben/`。脚本复用同仓库 `_framework` 的区域 OCR、Pillow 战斗锚点、拟人输入规划、MCP 会话和产物写入。默认 OCR 为 RapidOCRLite Metal（PP-OCRv6 Small），解释器从仓库 `.mcp.json` 读取（当前 conda `rustdesk-mcp` 环境）。在该环境安装 [requirements-ocr.txt](../requirements-ocr.txt) 后，首次识别会下载模型，识别始终在本机运行。用 `RUSTDESK_OCR_BACKEND=vision` 可改用 Apple Vision。
 
 ## 计划
 
@@ -40,22 +40,24 @@
 
 ## 副本内推进
 
-跳过剧情优先于任务条目；任务条目点击前要求坐标稳定 `navigation_delay`（默认 3 秒）；对话**几何点击**选项带（选项文字随剧情轮换，不作识别依据；读到文字时仅作更准的落点锚）；战斗只观察（战斗锚点兜底 OCR 闪烁）；奖励面板点"点击屏幕继续"区；"副本已完成"计一次并点击回城。对话/跳过点击后若画面处于转场（剧情过场可读 unknown 超一分钟），pending 宽限续期至 6 分钟而不是误判暂停。回城后 60 秒宽限内未见到灰框（`assist_grace`）也按已通关收尾（`missed_dungeon_end`），计数不回退。
+跳过剧情优先于任务条目；任务条目点击前要求坐标稳定 `navigation_delay`（默认 3 秒）；对话**几何点击**选项带（选项文字随剧情轮换，读到文字时仅作更准的落点锚）；战斗只观察（战斗锚点兜底 OCR 闪烁）。奖励面板点"点击屏幕继续"区，再点"副本已完成"，确认画面切换后计一次。对话或跳过点击后若画面处于转场，pending 最多可续期至 6 分钟。未见到灰框但持续看到回城画面达到 `assist_grace`（默认 60 秒）时按已通关收尾（`missed_dungeon_end`）。
+
+普通本在进本前复核卡片，通关后将卡图特征记录到当前窗口的 `cleared_normal_cards`。同一次运行后续选本会跳过匹配或过于相似的卡片。每个窗口单独记录，新运行从空记录开始。
 
 ## 运行与停止
 
 - 点击拟人（OCR 目标内随机采样、mouse_move 多步轨迹、点击前新帧复核）；滚动分段随机；输入意图先落盘，未确认不盲重试（侠士排队重试是唯一显式例外，属设计）。
 - 两窗独立；单窗异常（如面板无可用进入）只暂停该窗。未知画面 20 秒 warning 禁输入。开局或中途遇到已开副本自动收编（`adopted_open_dungeon`）。
 - 观察台默认启动并回连校验；`--no-viewer` 关闭。`state.json` 原子写每窗 knight/normal 计数、目标与最近观察；`events.jsonl` 记输入与恢复事件；`timeline.jsonl` 逐窗巡检。
-- 停止：说停或建 `<output>/STOP`；只终止本脚本 PID，不杀 bridge、不退游戏；等待中的进队请求由游戏倒计时自然取消。
+- 停止：说停或建 `<output>/STOP`；终止本 worker，远端游戏继续运行。最后一个 worker 退出后网关回收连接；等待中的进队请求由游戏倒计时自然取消。
 - 每分钟 keep_alive；活动锁兼容剑会/门派/秘境/抓鬼（`fuben` 标签）。
 
 ## 离线验证
 
 ```sh
 /opt/homebrew/Caskroom/miniconda/base/envs/rustdesk-mcp/bin/python mcp/skills/rustdesk-fuben/scripts/test_fuben.py
-/opt/homebrew/Caskroom/miniconda/base/envs/rustdesk-mcp/bin/python mcp/skills/rustdesk-fuben/scripts/replay_fuben.py --output /private/tmp/fuben-replay
-/opt/homebrew/Caskroom/miniconda/base/envs/rustdesk-mcp/bin/python mcp/skills/rustdesk-fuben/scripts/mock_e2e_fuben.py
+RUSTDESK_OCR_BACKEND=rapidocrlite-metal /opt/homebrew/Caskroom/miniconda/base/envs/rustdesk-mcp/bin/python mcp/skills/rustdesk-fuben/scripts/replay_fuben.py --output /private/tmp/fuben-replay
+RUSTDESK_OCR_BACKEND=rapidocrlite-metal /opt/homebrew/Caskroom/miniconda/base/envs/rustdesk-mcp/bin/python mcp/skills/rustdesk-fuben/scripts/mock_e2e_fuben.py
 ```
 
 mock 显式绑定 `_framework/mock.py`，不回退真实 fleet。结果见 [验证](validation.md)。

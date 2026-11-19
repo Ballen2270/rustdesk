@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from zhuagui import (CONFIRM, MODAL, TASK, ZhuaguiWorkflow, advance, begin_action,
-                    build_screens, build_workflow, make_state, map_position,
+                    build_screens, build_workflow, entry_scroll_delta, make_state, map_position,
                     row_button, snap_from_anchors, targets, titlebar_runs, validate,
                     cleanup_frames, unique_text, ACTIVITY, DIALOG_TAP)
 
@@ -48,10 +48,12 @@ class Policy(unittest.TestCase):
         self.assertEqual(self.step('normal', 1), 'open_activity')
 
     def test_select_daily_before_scrolling_or_participating(self):
+        self.s['entry_attempts'] = 8
         self.step('activity_panel', 0)
         self.assertEqual(self.step('activity_panel', 1), 'select_daily')
         begin_action(self.s, 'select_daily', 1)
         self.assertEqual(self.step('activity_panel', 2), 'join_entry')
+        self.assertNotIn('entry_attempts', self.s)
 
     def test_no_count_at_tenth_fight_or_bonus(self):
         self.claimed()
@@ -503,6 +505,14 @@ class RecognitionRules(unittest.TestCase):
         data = [item('捉鬼任务', .31, .21), item('参加', .86, .24, .05),
                 item('参加', .50, .24, .05), item('参加', .50, .37, .05)]
         self.assertEqual(row_button(data)[1]['x'], .50)
+
+    def test_scroll_reveals_participate_button_before_stopping(self):
+        previous_row = item('参加', .85, .47, .05)
+        entry = item('捉鬼任务', .67, .58)
+        self.assertEqual(entry_scroll_delta([previous_row], -3), -3)
+        self.assertEqual(entry_scroll_delta([previous_row, entry], -3), 1)
+        button = item('参加', .85, .60, .05)
+        self.assertEqual(entry_scroll_delta([previous_row, entry, button], 3), 0)
 
     def test_ambiguous_target_rejected_duplicate_ocr_merged(self):
         data = [item('捉鬼任务', .67, .21), item('捉鬼任务', .67, .21), item('参加', .86, .24, .05)]

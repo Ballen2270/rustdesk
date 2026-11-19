@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline stdio MCP test: two leader windows, one knight run + one normal run
+"""Offline stdio MCP test: two leader windows, one knight run + two normal runs
 each, driven through cropped reference frames — with the member ready popups
 living on the leader device and two extra mock devices (pc1/pc2/pc3, popup
 windows at 960/850/615px). The runner itself must find and click 准备 on every
@@ -70,7 +70,7 @@ def main():
     city2.save(images/'m_city.png')
 
     cfg = dict(device='pc1', calibrated=True, native_resolution=[1600, 600],
-               autocal=False, navigation_delay=1, knight_runs=1, normal_runs=1,
+               autocal=False, navigation_delay=1, knight_runs=1, normal_runs=2,
                activity_list_scroll=[.65, .25, .22, .32], rng_seed=7,
                members=['pc1', 'pc2', 'pc3'],
                windows=[dict(name='left', identity='mock left', rect=[0, 0, 760, 570]),
@@ -114,7 +114,10 @@ def main():
                         dict(from_='panel_k', box=[.29, .18, .16, .09], to='panel_k'),
                         dict(from_='panel_n', box=[.29, .18, .16, .09], to='panel_k'),
                         dict(from_='panel_k', box=[.20, .74, .16, .09], to='wait'),
-                        dict(from_='panel_n', box=[.20, .74, .16, .09], to='m8'),
+                        dict(from_='panel_n', box=[.20, .74, .16, .09], to='m8',
+                             click_text='normal-left'),
+                        dict(from_='panel_n', box=[.45, .74, .16, .09], to='m8',
+                             click_text='normal-right'),
                         dict(from_='m8', box=[.79, .30, .20, .10], to='m9'),
                         dict(from_='m9', box=[.76, .19, .24, .11], to='m10'),
                         dict(from_='m10', box=[.68, .66, .29, .16], to='m11'),
@@ -148,12 +151,13 @@ def main():
                '--config', str(work/'config.json'), '--output', str(work/'run'),
                '--mcp-spec', str(work/'mock-spec.json'), '--execute', '--no-viewer']
     print(f'Mock only: {work}', flush=True)
-    proc = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=900)
     state = json.loads((work/'run/state.json').read_text())
     assert proc.returncode == 0, (state, proc.stderr[-2000:])
     assert state['status'] == 'complete', state['status']
     for win in state['windows']:
-        assert win['knight'] == 1 and win['normal'] == 1, win
+        assert win['knight'] == 1 and win['normal'] == 2, win
+        assert len(win['cleared_normal_cards']) == 2, win
     # every member device was readied by the sweep itself — pc1 shares the
     # leader device (full-frame composite), pc3 is the 615px window whose
     # button OCRs as 淮备 and only the pair rule finds it
@@ -163,9 +167,13 @@ def main():
     for name in ('left', 'right'):
         sent = [e['intent'] for e in events if e.get('window') == name and 'intent' in e]
         assert 'skip_story' in sent and 'dialog_confirm' in sent and 'finish_dungeon' in sent, sent
-        assert sent.count('enter_dungeon') == 2, sent
+        assert sent.count('enter_dungeon') == 3, sent
         assert 'select_daily' in sent and 'join_dungeon' in sent, sent
     clicks = [json.loads(l) for l in click_path.read_text().splitlines()]
+    for leader in ('pc1:left', 'pc1:right'):
+        entries = [c['action'] for c in clicks
+                   if c['window'] == leader and ':normal-' in c['action']]
+        assert entries == ['m8:normal-left→m8', 'm8:normal-right→m8'], entries
     member_clicks = [c for c in clicks
                      if c['window'] in ('pc1:full', 'pc2:left', 'pc3:left')
                      and 'm_city' in c['action']]
