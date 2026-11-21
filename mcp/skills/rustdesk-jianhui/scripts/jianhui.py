@@ -15,14 +15,16 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 
 from PIL import Image
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))  # mcp/skills, for _framework
 from _framework.artifacts import save, shot_name
+from _framework.ocr_cache import RegionOCRCache
 from _framework.vision import BattleAnchors, green_label, ocr, region_ocr
 from _framework.worker_locks import device_locks, input_transaction, require_gateways, reserve_window, validate_shared
-from _framework.window_targets import locate_targets
+from _framework.window_targets import covered_fraction, locate_targets
 
 SLOTS = [[.20, .65, .16, .15], [.37, .68, .16, .15],
          [.56, .65, .16, .15], [.75, .62, .17, .16]]
@@ -81,6 +83,9 @@ def classify(items, keyword='', slots=SLOTS, bands=None):
         state = 'result'
     elif panel:
         state = 'panel'
+    elif (has('大厅', top) and has('天梯对战', (.25, .25, .45, .55))
+          and has('休闲模式', (.55, .25, .45, .55))):
+        state = 'lobby'
     elif kickwarn:
         state = 'kickwarn'
     elif room and has('取消匹配', bottom):
@@ -103,27 +108,87 @@ def band_hit(items, text, box, confidence=.25):
                for it in items)
 
 
-def recognize(img, keyword='', slots=SLOTS, anchors=None, active=False, bands=None):
+def mask_strips(img, strips, color=(96, 96, 96)):
+    for sx, sy, sw, sh in strips:
+        x0, y0 = round(sx*img.width), round(sy*img.height)
+        x1, y1 = round((sx+sw)*img.width), round((sy+sh)*img.height)
+        if x1 > x0 and y1 > y0:
+            img.paste(color, (x0, y0, x1, y1))
+
+
+def clamp_box(box, strips):
+    x, y, w, h = box
+    for sx, sy, sw, sh in strips:
+        if sx >= x+w or sx+sw <= x or sy >= y+h or sy+sh <= y:
+            continue
+        if sx <= x < sx+sw:
+            x, w = sx+sw, w-(sx+sw-x)
+        if sx < x+w <= sx+sw:
+            w = sx-x
+        if sy <= y < sy+sh:
+            y, h = sy+sh, h-(sy+sh-y)
+        if sy < y+h <= sy+sh:
+            h = sy-y
+    return x, y, max(w, 0.0), max(h, 0.0)
+
+
+def point_in_strips(px, py, strips):
+    return any(sx <= px < sx+sw and sy <= py < sy+sh for sx, sy, sw, sh in strips)
+
+
+def recognize(img, keyword='', slots=SLOTS, anchors=None, active=False, bands=None, cache=None):
     bands = bands or DEFAULT_BANDS
     started = time.monotonic()
-    items = region_ocr(img, bands['top'])
-    items.extend(region_ocr(img, (0, .75, 1, .25)))
+    read = cache.read if cache is not None else region_ocr
+    quick_items = None
+    if active:
+        quick_items = ocr(img)
+        quick_obs = classify(quick_items, keyword, slots, bands)
+        if quick_obs['state'] == 'battle':
+            return dict(state='battle', ready=quick_obs['ready'],
+                        button=quick_obs['button'], source='battle_fast_ocr',
+                        recognition_seconds=round(time.monotonic()-started, 4)), quick_items
+    items = read(img, bands['top'])
+    items.extend(read(img, (0, .75, 1, .25)))
     source = 'roi_ocr'
     modal_scanned = False
     ready_scanned = False
     if any('房间' in it['text'] and it['y'] < .1 for it in items):
-        items.extend(region_ocr(img, bands['room_band'], 2))
+        items.extend(read(img, bands['room_band'], 2))
     obs = classify(items, keyword, slots, bands)
     if obs['state'] != 'panel' and band_hit(items, '每周任务', bands['panel_title']):
         # Small windows misread the 战斗历程 tab at zoom 1 (程→桯); re-scan the
         # panel strip enlarged before the panel state is lost.
-        items.extend(region_ocr(img, bands['panel_body'], 2))
+        items.extend(read(img, bands['panel_body'], 2))
+        obs = classify(items, keyword, slots, bands)
+    if obs['state'] in ('room', 'ready'):
+        items.extend(read(img, bands['modal'], 2))
+        modal_scanned = True
+        obs = classify(items, keyword, slots, bands)
+    # Card heights can shift after a rank change. Keep each member's column
+    # fixed and accept an out-of-slot label only with its green badge.
+    if obs['state'] == 'room':
+        adjusted = []
+        for seen, slot in zip(obs['ready'], slots):
+            x, y, w, h = slot
+            top = max(0, y-.04)
+            extended = (x, top, w, y+h-top)
+            if not seen and any(
+                    re.sub(r'[^\u4e00-\u9fff]', '', it['text']) == '准备'
+                    and it['score'] >= .35
+                    and x <= it['x']+it['w']/2 <= x+w
+                    and top <= it['y']+it['h']/2 < y
+                    and green_label(img, it) for it in items):
+                adjusted.append(extended)
+            else:
+                adjusted.append(slot)
+        slots = adjusted
         obs = classify(items, keyword, slots, bands)
     if obs['state'] in ('room', 'matching'):
         ready_scanned = True
         for ready, slot in zip(obs['ready'], slots):
             if not ready:
-                items.extend(region_ocr(img, slot, 3))
+                items.extend(read(img, slot, 3))
         obs = classify(items, keyword, slots, bands)
     ready_lo, ready_hi = bands['ready_y']
     for it in items:
@@ -132,23 +197,23 @@ def recognize(img, keyword='', slots=SLOTS, anchors=None, active=False, bands=No
                 and green_label(img, it)):
             it.update(raw_text=it['text'], raw_score=it['score'], text='准备', score=max(.5, it['score']), evidence='ocr+green_background')
     obs = classify(items, keyword, slots, bands)
-    if obs['state'] in ('room', 'ready'):
+    if not modal_scanned and obs['state'] in ('room', 'ready'):
         # The kick-warning modal sits mid-screen; its band is only scanned there.
-        items.extend(region_ocr(img, bands['modal'], 2))
+        items.extend(read(img, bands['modal'], 2))
         modal_scanned = True
         obs = classify(items, keyword, slots, bands)
     if obs['state'] == 'unknown':
-        items.extend(region_ocr(img, bands['round'], 3))
+        items.extend(read(img, bands['round'], 3))
         obs = classify(items, keyword, slots, bands)
     if obs['state'] == 'unknown':
-        items.extend(ocr(img))
+        items.extend(quick_items if quick_items is not None else ocr(img))
         obs = classify(items, keyword, slots, bands)
         source = 'full_ocr_fallback'
     if obs['state'] in ('room', 'ready'):
         if not all(obs['ready']) and not ready_scanned:
             for ready, slot in zip(obs['ready'], slots):
                 if not ready:
-                    items.extend(region_ocr(img, slot, 3))
+                    items.extend(read(img, slot, 3))
             for it in items:
                 if (ready_lo <= it['y'] < ready_hi and it['score'] >= .25
                         and re.sub(r'[^\u4e00-\u9fff]', '', it['text']) == '准备'
@@ -156,7 +221,7 @@ def recognize(img, keyword='', slots=SLOTS, anchors=None, active=False, bands=No
                     it.update(raw_text=it['text'], raw_score=it['score'], text='准备',
                               score=max(.5, it['score']), evidence='ocr+green_background')
         if not modal_scanned:
-            items.extend(region_ocr(img, bands['modal'], 2))
+            items.extend(read(img, bands['modal'], 2))
         obs = classify(items, keyword, slots, bands)
     # Learned anchors can only maintain an already-confirmed battle, never start one.
     if obs['state'] == 'unknown' and active and anchors is not None and anchors.matches(img):
@@ -170,6 +235,9 @@ def advance(s, obs, now, target, room_timeout=90):
     """Two consecutive observations before transitions; never retry an input."""
     state = obs['state']
     if s.get('paused') or s['count'] >= target:
+        return None
+    if state == 'lobby':
+        s['paused'] = 'host in Jianhui lobby; re-enter the team room'
         return None
     if state != 'unknown':
         s.pop('warning', None)
@@ -195,7 +263,7 @@ def advance(s, obs, now, target, room_timeout=90):
             s.pop('pending', None)
         elif pending == 'match' and state == 'kickwarn':
             s.pop('pending', None)
-        elif pending == 'close' and state in ('room', 'ready', 'matching', 'battle', 'result'):
+        elif pending == 'close' and state in ('room', 'ready', 'matching', 'kickwarn', 'battle', 'result'):
             s.pop('pending', None)
         elif pending == 'rematch' and state in ('matching', 'battle'):
             s.pop('pending', None)
@@ -392,17 +460,33 @@ async def run(args):
                     if stopping():
                         raise InterruptedError('stop requested')
                     result = await asyncio.wait_for(session.call_tool(name, {'device': device, **kwargs}), 12)
-                    if result.is_error:
+                    if getattr(result, 'is_error', getattr(result, 'isError', False)):
                         raise RuntimeError(str(result.content))
                     return result.content
 
                 await locate_targets(cfg, call, args.output, 'jianhui')
+                def win_device(win):
+                    return win.get('device', cfg['device'])
+
+                occlusion = []
+                for win in cfg['windows']:
+                    strips = win.get('occlusion') or []
+                    bands = merge_bands(win.get('bands', cfg.get('bands')))
+                    covered = {key: covered_fraction(box, strips)
+                               for key, box in (('match_button', bands['bottom']),
+                                                ('kick_button', bands['kick_button']),
+                                                ('kick_wait', bands['kick_wait']))}
+                    if any(value > .8 for value in covered.values()):
+                        raise ValueError(win['name']+': neighbor window covers a critical match/dialog region')
+                    occlusion.append(dict(window=win['name'], device=win_device(win),
+                                          strips=strips, covered=covered))
+                if any(entry['strips'] for entry in occlusion):
+                    save(args.output/'occlusion.json', occlusion)
+                    for entry in occlusion:
+                        event(window=entry['window'], occlusion=entry)
                 if shared:
                     for win in cfg['windows']:
                         locks.append(reserve_window(win.get('device', cfg['device']), win['rect']))
-
-                def win_device(win):
-                    return win.get('device', cfg['device'])
 
                 async def capture(win):
                     x, y, w, h = win['rect']
@@ -417,6 +501,7 @@ async def run(args):
                     img = Image.open(io.BytesIO(base64.b64decode(blob))).convert('RGB')
                     if img.size != (w, h):
                         raise RuntimeError('Crop resized or clipped')
+                    mask_strips(img, win.get('occlusion') or [])
                     return img
 
                 async def capture_device(dev):
@@ -445,6 +530,8 @@ async def run(args):
                 lease = 0
                 loop_index = 0
                 anchors = [BattleAnchors() for _ in cfg['windows']]
+                caches = [RegionOCRCache(region_ocr) if cfg.get('ocr_cache', True) else None
+                          for _ in cfg['windows']]
                 win_slots = [w.get('ready_slots', cfg.get('ready_slots', SLOTS)) for w in cfg['windows']]
                 win_bands = [merge_bands(w.get('bands', cfg.get('bands'))) for w in cfg['windows']]
                 summary['status'] = 'running'
@@ -461,11 +548,18 @@ async def run(args):
                             continue
                         img = await capture(win)
                         img.save(args.output/f"latest-{win['name']}.png")
-                        obs, items = await asyncio.to_thread(recognize, img, win['room_keyword'], win_slots[i], anchors[i], s.get('active', False), win_bands[i])
+                        obs, items = await asyncio.to_thread(recognize, img, win['room_keyword'], win_slots[i], anchors[i], s.get('active', False), win_bands[i], caches[i])
                         if not s.get('initialized'):
-                            if obs['state'] not in ('room', 'ready', 'panel', 'kickwarn'):
+                            acceptable_start = ('room', 'ready', 'panel', 'kickwarn')
+                            if args.adopt_active_battle:
+                                acceptable_start += ('battle',)
+                            if obs['state'] == 'lobby':
+                                s['paused'] = 'host in Jianhui lobby; re-enter the team room'
+                            elif obs['state'] not in acceptable_start:
                                 s['paused'] = 'start requires prepared room; reconcile ongoing match'
                                 await save_alignment_evidence(win_device(win), f'start state {obs["state"]}')
+                            elif obs['state'] == 'battle':
+                                s['active'] = True
                             s['initialized'] = True
                         prior = s.get('seen')
                         had_pending = s.get('pending')
@@ -541,9 +635,24 @@ async def run(args):
                                         x, y, w, h = win['rect']
                                         if action in ('match', 'rematch'):
                                             b = check['button']
-                                            px, py = b['x']+b['w']/2, b['y']+b['h']/2
+                                            target_box = (b['x'], b['y'], b['w'], b['h'])
                                         else:
-                                            px, py = cfg.get('panel_close', [.907, .122])
+                                            cx, cy = cfg.get('panel_close', [.907, .122])
+                                            target_box = (cx-.01, cy-.01, .02, .02)
+                                        strips = win.get('occlusion') or []
+                                        target_box = clamp_box(target_box, strips)
+                                        if target_box[2] < .005 or target_box[3] < .005:
+                                            s['paused'] = 'click target hidden by a neighbor window'
+                                            event(window=win['name'], action_aborted=action,
+                                                  reason=s['paused'])
+                                            continue
+                                        px = target_box[0]+target_box[2]/2
+                                        py = target_box[1]+target_box[3]/2
+                                        if point_in_strips(px, py, strips):
+                                            s['paused'] = 'click landing point hidden by a neighbor window'
+                                            event(window=win['name'], action_aborted=action,
+                                                  reason=s['paused'])
+                                            continue
                                         button = 'right' if action == 'close' else 'left'
                                         s.update(pending=action, sent=time.monotonic())
                                         persist()
@@ -564,6 +673,7 @@ async def run(args):
     except (Exception, BaseExceptionGroup) as exc:
         summary.update(status='stopped' if stopping() else 'paused', error=str(exc))
         event(error=str(exc))
+        traceback.print_exception(exc)
     finally:
         persist()
         if viewer_proc and viewer_proc.poll() is None:
@@ -586,6 +696,8 @@ def main():
     live.add_argument('--config', type=Path, required=True)
     live.add_argument('--output', type=Path, required=True)
     live.add_argument('--execute', action='store_true')
+    live.add_argument('--adopt-active-battle', action='store_true',
+                      help='Adopt a manually started battle on the first frame and count its result')
     live.add_argument('--resume-state', type=Path, help='Explicitly verified checkpoint; never automatic recovery')
     live.add_argument('--games', type=int, default=10)
     live.add_argument('--minutes', type=float, default=0, help='Optional task limit in minutes; 0 means no time limit')

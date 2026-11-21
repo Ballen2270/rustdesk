@@ -84,8 +84,8 @@ class Policy(unittest.TestCase):
         self.s = make_state(2, 2)
         self.s['initialized'] = True
 
-    def step(self, state, t, items=(), pos=None, tab=None):
-        return advance(self.s, dict(obs(state, pos), dungeon_tab=tab), list(items), t, self.wf, CFG)
+    def step(self, state, t, items=(), pos=None, tab=None, normal_name=None):
+        return advance(self.s, dict(obs(state, pos), dungeon_tab=tab, normal_name=normal_name), list(items), t, self.wf, CFG)
 
     # ---- planning ----
 
@@ -314,11 +314,17 @@ class Policy(unittest.TestCase):
         self.step('dungeon_map', 5)
         self.assertNotIn('cleared_normal_cards', self.s)
         self.step('dungeon_done', 6)
-        self.step('dungeon_done', 7)
+        self.assertEqual(self.step('dungeon_done', 7, normal_name='金蝉心'), 'finish_dungeon')
         begin_action(self.s, 'finish_dungeon', 7)
         self.step('normal', 8)
         self.assertEqual(self.s['normal'], 1)
         self.assertEqual(self.s['cleared_normal_cards'], ['card'])
+        self.assertEqual(self.s['cleared_normal_names'], ['金蝉心'])
+        self.s.update(run_open=True, entering='normal')
+        self.step('dungeon_done', 9, normal_name='金蝉心')
+        self.assertIsNone(self.step('dungeon_done', 10, normal_name='金蝉心'))
+        self.assertIn('paused', self.s)
+        self.assertEqual(self.s['normal'], 1)
 
     def test_second_run_still_counts_after_first_finish(self):
         # Live mock failure: `finishing` survived the first finish click and
@@ -337,15 +343,13 @@ class Policy(unittest.TestCase):
         self.assertEqual(self.s['knight'], 2)              # counted again
         self.assertFalse(self.s['run_open'])
 
-    def test_sustained_city_closes_a_run_without_the_gray_box(self):
+    def test_sustained_city_requires_completion_evidence(self):
         self.claimed_run()
         self.assertIsNone(self.step('normal', 5))          # streak gate
         self.assertIsNone(self.step('normal', 6))          # city clock starts
         self.assertIsNone(self.step('normal', 70))         # grace expires
-        self.assertEqual(self.s['recovered'], 'missed_dungeon_end')
-        self.assertEqual(self.s['knight'], 1)
-        self.assertFalse(self.s['run_open'])
-        self.assertEqual(self.step('normal', 71), 'open_activity')
+        self.assertIn('without confirmed', self.s['paused'])
+        self.assertEqual(self.s['knight'], 0)
 
     # ---- unknown / adoption ----
 
@@ -466,6 +470,11 @@ class Policy(unittest.TestCase):
     def test_dialog_option_ignores_prompt_line(self):
         items = [item('请选择要做的事：', .75, .62, w=.16), item('得罪了！', .80, .71, w=.10)]
         self.assertIn('得罪了', dialog_option(items)['text'])
+
+    def test_dialog_option_accepts_two_character_label(self):
+        prompt = item('请选择要做的事：', .694, .607, w=.164)
+        option = item('且慢', .804, .701, w=.052)
+        self.assertEqual(dialog_option([prompt, option]), option)
 
     def test_ready_screen_signature(self):
         wf = FubenWorkflow(build_screens(), [])

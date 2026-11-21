@@ -50,6 +50,26 @@ class OverlapTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'matched 0'):
             resolve_accounts(cfg, {'pc1': inventory}, {'pc1': image}, lambda *args: [])
 
+    def test_jianhui_selection_masks_small_neighbor_overlap(self):
+        pc1 = dict(device='pc1', native_resolution=[1920, 1080], windows=[
+            dict(id='w1', rect=[2, 30, 643, 490], items=[dict(text='甲的房间', score=.9)]),
+            dict(id='w2', rect=[646, 30, 649, 491], items=[dict(text='甲的房间', score=.9)])])
+        pc3 = dict(device='pc3', native_resolution=[1920, 1080], windows=[
+            dict(id='w1', rect=[1, 32, 654, 493], items=[dict(text='乙的房间', score=.9)]),
+            dict(id='w2', rect=[663, 30, 643, 490], items=[dict(text='乙的房间', score=.9)]),
+            dict(id='w3', rect=[1285, 328, 631, 476], items=[dict(text='乙的房间', score=.9)])])
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory)/'pc1.json', Path(directory)/'pc3.json']
+            for path, data in zip(paths, (pc1, pc3)):
+                path.write_text(json.dumps(data))
+            cfg = build_config(dict(windows=[{}, {}]), paths,
+                               ['pc1:w2', 'pc3:w2'], ['甲的房间', '乙的房间'], 'jianhui')
+        self.assertEqual(cfg['windows'][0]['occlusion'], [])
+        strip = cfg['windows'][1]['occlusion'][0]
+        for actual, expected in zip(strip, ((1285-663)/643, (328-30)/490,
+                                            21/643, (520-328)/490)):
+            self.assertAlmostEqual(actual, expected)
+
 
 if __name__ == '__main__':
     unittest.main()

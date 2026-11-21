@@ -68,7 +68,6 @@ import bridge_fleet  # noqa: E402
 from skills._framework.worker_locks import worker_lease  # noqa: E402
 
 IDLE_EXIT_S = 300.0     # no bridge and no client traffic -> exit
-INPUT_IDLE_S = 600.0
 INPUT_COMMANDS = frozenset(('click', 'drag', 'key', 'move', 'scroll', 'send_2fa', 'type'))
 ACCEPT_TIMEOUT_S = 1.0
 # bridge.rs runs its io_loop once: after a disconnect the IPC keeps answering
@@ -140,7 +139,7 @@ class Gateway:
                 if self.stopping.is_set():
                     raise RuntimeError('gateway is shutting down')
                 if self.input_idle and cmd not in INPUT_COMMANDS:
-                    raise RuntimeError('connection released after 10 minutes without input; call restart_bridge')
+                    raise RuntimeError('connection released due to input inactivity; call restart_bridge')
                 if cmd in INPUT_COMMANDS or self.dev.spawned is None:
                     self.last_input = time.monotonic()
                     self.input_idle = False
@@ -298,17 +297,18 @@ class Gateway:
             return True
 
     def _release_on_input_idle(self) -> None:
-        if time.monotonic() - self.last_input < INPUT_IDLE_S:
+        timeout = self.dev.cfg.input_idle_timeout
+        if not timeout or time.monotonic() - self.last_input < timeout:
             return
         if not self.dev.action_lock.acquire(blocking=False):
             return
         try:
             if (self.dev.spawned is not None
-                    and time.monotonic() - self.last_input >= INPUT_IDLE_S
+                    and time.monotonic() - self.last_input >= timeout
                     and self.dev._teardown_owned()):
                 self.input_idle = True
                 self.frame_seq = self.frame_payload = None
-                print(f"[gateway] {self.name}: no input for {INPUT_IDLE_S:.0f}s — disconnected",
+                print(f"[gateway] {self.name}: no input for {timeout:.0f}s — disconnected",
                       file=sys.stderr)
         except (OSError, RuntimeError) as exc:
             print(f"[gateway] {self.name}: idle disconnect failed: {exc}", file=sys.stderr)

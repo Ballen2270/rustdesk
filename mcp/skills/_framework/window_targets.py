@@ -33,7 +33,7 @@ ACTIVITIES = ('zhuagui', 'fuben', 'menpai', 'mijing', 'jianhui')
 # Activities whose runner consumes a per-window occlusion map (masked OCR +
 # click guards). They may select windows whose edges are overlapped by
 # neighbor clients; every other activity keeps the strict uncovered rule.
-OCCLUSION_AWARE_ACTIVITIES = {'menpai'}
+OCCLUSION_AWARE_ACTIVITIES = {'menpai', 'jianhui'}
 
 # ---- per-device window inventory cache -----------------------------------
 # Full-screen OCR discovery costs seconds per device (see FRAMEWORK.md
@@ -458,7 +458,7 @@ def build_config(template, inventory_paths, targets, identities, activity):
             raise ValueError('Selected window '+target+' has an estimated '
                              'edge (overlay panel occlusion); rescan after '
                              'the connection panel hides')
-        ensure_selectable(candidate, inventory, activity in OCCLUSION_AWARE_ACTIVITIES)
+        strips = ensure_selectable(candidate, inventory, activity in OCCLUSION_AWARE_ACTIVITIES)
         win = copy.deepcopy(defaults[index]) if index < len(defaults) else {}
         win.update(name='target-'+str(index+1), device=device,
                    rect=list(candidate['rect']), native_resolution=list(inventory['native_resolution']),
@@ -467,6 +467,8 @@ def build_config(template, inventory_paths, targets, identities, activity):
         if activity == 'jianhui':
             win['room_keyword'] = re.sub(r'的房间$', '', identity.strip())
             _calibrate_jianhui_window(win, inventory_dirs[device], candidate)
+        if activity in OCCLUSION_AWARE_ACTIVITIES:
+            win['occlusion'] = strips
         windows.append(win)
     cfg.update(windows=windows, calibrated=True,
                native_resolution=windows[0]['native_resolution'],

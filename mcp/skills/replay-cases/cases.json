@@ -1,0 +1,50 @@
+[
+  {
+    "skill": "fuben",
+    "image": "ordinary-cleared-left.webp",
+    "expect": {
+      "state": "dungeon_panel",
+      "dungeon_tab": "normal"
+    },
+    "card_x": [
+      0.47,
+      0.58
+    ]
+  },
+  {
+    "skill": "zhuagui",
+    "image": "ghost-battle.webp",
+    "rect": [
+      0,
+      25,
+      771,
+      576
+    ],
+    "active": true,
+    "expect": {
+      "state": "battle"
+    }
+  },
+  {
+    "skill": "zhuagui",
+    "image": "ghost-finished.webp",
+    "rect": [
+      0,
+      25,
+      769,
+      578
+    ],
+    "active": true,
+    "expect": {
+      "state": "round_done"
+    }
+  },
+  {
+    "skill": "jianhui",
+    "image": "jianhui-result.webp",
+    "active": true,
+    "expect": {
+      "state": "result"
+    }
+  }
+]

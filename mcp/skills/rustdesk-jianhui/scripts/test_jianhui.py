@@ -7,12 +7,31 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from PIL import Image, ImageDraw
 from jianhui import (advance, checkpoint, classify, close_retry_needed, configured_devices,
-                     merge_bands, recognize, shot_name, validate, DEFAULT_BANDS, SLOTS)
+                     clamp_box, mask_strips, merge_bands, point_in_strips, recognize,
+                     shot_name, validate, DEFAULT_BANDS, SLOTS)
 from auto_layout import find_taskbar_frac, fuzzy_in, title_band_extent
 from local_features import BattleAnchors
 
 
 class StateTests(unittest.TestCase):
+    def test_occlusion_masks_neighbor_and_clamps_clicks(self):
+        image = Image.new('RGB', (100, 100), 'white')
+        strips = [(.9, .5, .1, .5)]
+        mask_strips(image, strips)
+        self.assertEqual(image.getpixel((95, 75)), (96, 96, 96))
+        box = clamp_box((.84, .9, .14, .08), strips)
+        self.assertLessEqual(box[0]+box[2], .9)
+        self.assertFalse(point_in_strips(box[0]+box[2]/2, box[1]+box[3]/2, strips))
+
+    def test_active_battle_uses_full_frame_fast_path(self):
+        items = [dict(text='12', score=.9, x=.47, y=.02, w=.03, h=.02),
+                 dict(text='取消', score=.9, x=.93, y=.91, w=.04, h=.03)]
+        with patch('jianhui.ocr', return_value=items), \
+                patch('jianhui.region_ocr', side_effect=AssertionError('ROI OCR should be skipped')):
+            obs, _ = recognize(Image.new('RGB', (960, 720)), active=True)
+        self.assertEqual(obs['state'], 'battle')
+        self.assertEqual(obs['source'], 'battle_fast_ocr')
+
     def test_visual_fallback_only_maintains_existing_battle(self):
         anchors = BattleAnchors()
         with patch('jianhui.ocr', return_value=[]), patch.object(anchors, 'matches', return_value=True):

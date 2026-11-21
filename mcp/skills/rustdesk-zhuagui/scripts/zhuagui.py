@@ -148,6 +148,8 @@ class ZhuaguiWorkflow(Workflow):
         if text_hits(items, '请选择要做的事', MENU_HEAD):
             menu = next(x for x in self.screens if x.name == 'claim_menu')
             return 'claim_menu' if menu.match(items) else 'unknown'
+        if self.screens[1].match(items):
+            return 'insufficient_popup'
         if battle_hits(items):
             return 'battle'
         return super().classify(items)
@@ -182,6 +184,14 @@ def task_progress(items):
             if m:
                 return int(m[1]), int(m[2])
     return None, None
+
+
+def ghost_task_target(items, task_n, task_total):
+    target = unique_text(items, '捉鬼', TASK)
+    if target is not None or task_n is None or task_total is None:
+        return target
+    title = [item for item in items if task_progress([item]) == (task_n, task_total)]
+    return unique_text(title, '捉鬼', TASK)
 
 
 def map_position(items):
@@ -318,6 +328,17 @@ def measure_joined_titlebar(img, rect):
 def recognize(img, wf, anchors=None, active=False, cache=None):
     started = time.monotonic()
     read = cache.read if cache is not None else region_ocr
+    full = None
+    if active:
+        full = ocr(img)
+        digit = any(it['text'].isdigit() and text_hits([it], it['text'], ROUND, .5)
+                    for it in full)
+        if digit and text_hits(full, '取消', CANCEL, .5):
+            checked = full + read(img, MODAL, 2)
+            if wf.classify(checked) == 'battle':
+                return dict(state='battle', source='battle_fast_ocr', task_n=None,
+                            task_total=None, map_position=map_position(checked),
+                            recognition_seconds=round(time.monotonic()-started, 4)), checked
     items = []
     # Always scan the modal before classifying background UI.
     for box in (MODAL, TOP, TABS, MENU_HEAD, MENU_FIRST, MENU_OTHER, TASK, ROUND, CANCEL):
@@ -337,7 +358,7 @@ def recognize(img, wf, anchors=None, active=False, cache=None):
         items += read(img, LIST, 2)
         state = wf.classify(items)
     if state == 'unknown':
-        items += ocr(img)
+        items += full if full is not None else ocr(img)
         state = wf.classify(items)
         source = 'full_ocr_fallback'
     if state == 'unknown' and active and anchors is not None and anchors.matches(img):
@@ -541,7 +562,7 @@ def advance(s, obs, now, wf, cfg, execute=True, rng=None):
             if s['mode'] == 'double':
                 s['estimated_spent'] += 40
             if s['count'] < s['target']:
-                s['continue_delay'] = (rng if rng is not None else random).uniform(10, 40)
+                s['continue_delay'] = (rng if rng is not None else random).uniform(0, 20)
                 s['continue_at'] = now+s['continue_delay']
     if state == 'unknown':
         s.setdefault('unknown_since', now)
@@ -894,6 +915,8 @@ async def run(args):
                     if delta == 1:
                         return
                 return
+        elif action == 'goto_ghost':
+            item = ghost_task_target(items, check['task_n'], check['task_total'])
         else:
             item = (None if isinstance(node.act, ClickPoint)
                     else unique_text(items, node.act.text, node.act.box))
@@ -932,6 +955,8 @@ async def run(args):
         if not fixed:
             moved_obs, moved_items = await asyncio.to_thread(recognize, moved_image, wf, cache=cache)
             moved_item = (row_button(moved_items)[1] if action == 'join_entry'
+                          else ghost_task_target(moved_items, check['task_n'], check['task_total'])
+                          if action == 'goto_ghost'
                           else unique_text(moved_items, node.act.text, node.act.box))
             if (moved_obs['state'] != check['state'] or moved_item is None
                     or not (moved_item['x']*w <= px <= (moved_item['x']+moved_item['w'])*w

@@ -107,7 +107,7 @@ def main():
             ended = next(e for e in events if e.get('window') == name
                          and e.get('observation', {}).get('state') == 'round_done' and e['count'] == 1)
             continued = next(e for e in events if e.get('window') == name and e.get('sent') == 'continue_round')
-            assert 10 <= ended['continue_delay'] <= 40, ended
+            assert 0 <= ended['continue_delay'] <= 20, ended
             assert continued['time']-ended['time'] >= ended['continue_delay'], (ended, continued)
         assert actions.count('goto_ghost') == args.rounds, actions
         assert actions.count('dismiss_dialog') == args.rounds, actions  # once per claim

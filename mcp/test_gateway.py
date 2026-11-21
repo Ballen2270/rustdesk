@@ -247,7 +247,7 @@ config = "{child}"
 """)
 
     import bridge_fleet
-    from device_gateway import Gateway, INPUT_IDLE_S
+    from device_gateway import Gateway
     from skills._framework.worker_locks import worker_lease
 
     fake = FakeBridge(BRIDGE_PORT)
@@ -435,7 +435,12 @@ idle_timeout = 600
         gateway = Gateway(spawn_toml, "respawn")
         try:
             gateway.reply({"cmd": "status"})
-            gateway.last_input = time.monotonic()-INPUT_IDLE_S-1
+            gateway.last_input = time.monotonic()-bridge_fleet.INPUT_IDLE_S-1
+            gateway.dev.cfg.input_idle_timeout = 0
+            gateway._release_on_input_idle()
+            check("zero input_idle_timeout keeps the bridge connected",
+                  gateway.dev.spawned is not None and not gateway.input_idle)
+            gateway.dev.cfg.input_idle_timeout = bridge_fleet.INPUT_IDLE_S
             gateway.reply({"cmd": "status"})
             gateway.reply({"cmd": "gateway_keep_alive", "minutes": 5})
             gateway._release_on_input_idle()

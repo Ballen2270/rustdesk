@@ -73,6 +73,7 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 IPC_TIMEOUT_S = 30.0
+INPUT_IDLE_S = 600.0
 # Gateway mode: the gateway serializes every device command under its action
 # lock (up to ACTION_LOCK_TIMEOUT_S=45s), so a queued command can legally wait
 # longer than IPC_TIMEOUT_S before it is even serviced. The recv timeout must
@@ -231,6 +232,7 @@ class DeviceCfg:
     # (single owner for the bridge, cross-process input serialization, shared
     # decoded-frame cache). None = talk to the bridge directly (legacy path).
     gateway_port: int | None = None
+    input_idle_timeout: float = INPUT_IDLE_S
 
 
 @dataclass
@@ -1063,6 +1065,7 @@ class Fleet:
                     idle_timeout=idle_timeout,
                     max_duration=max_duration,
                     gateway_port=gateway_port,
+                    input_idle_timeout=_num("input_idle_timeout", INPUT_IDLE_S),
                 ),
                 bridge_bin=bridge_bin,
                 fleet_path=path,
@@ -1332,8 +1335,15 @@ def _register_fleet_tools(server: Any, fleet: Fleet) -> None:  # noqa: ANN401 â€
         max_width = max(256, min(int(max_width), 2560))
 
         def capture() -> dict[str, Any]:
-            with dev.action():
-                rgba, w, h, stale, seq, st = dev.fetch_frame(wait_for_new_frame, 3.0)
+            try:
+                with dev.action():
+                    rgba, w, h, stale, seq, st = dev.fetch_frame(wait_for_new_frame, 3.0)
+            except RuntimeError as exc:
+                if "connection released due to input inactivity" not in str(exc):
+                    raise
+                dev.restart()
+                with dev.action():
+                    rgba, w, h, stale, seq, st = dev.fetch_frame(wait_for_new_frame, 3.0)
             crop = None
             if crop_x is not None and crop_y is not None and crop_w and crop_h:
                 cx, cy = max(0, crop_x), max(0, crop_y)

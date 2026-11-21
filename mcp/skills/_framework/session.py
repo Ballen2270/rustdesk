@@ -65,7 +65,7 @@ def make_call(session, stopping, timeout=12):
         if stopping():
             raise InterruptedError('stop requested')
         result = await asyncio_wait_for_call(session, name, device, timeout, kwargs)
-        if result.is_error:
+        if getattr(result, 'is_error', getattr(result, 'isError', False)):
             raise RuntimeError(str(result.content))
         return result.content
     return call

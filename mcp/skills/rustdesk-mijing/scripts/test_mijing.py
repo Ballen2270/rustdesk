@@ -2,8 +2,10 @@
 connect to a device and never run OCR (synthetic items only)."""
 import random
 import unittest
+from unittest.mock import patch
+from PIL import Image
 
-from mijing import MijingWorkflow, battle_hits, bookkeep, build_screens, build_workflow, validate
+from mijing import MijingWorkflow, battle_hits, bookkeep, build_screens, build_workflow, recognize, validate
 from _framework.humanize import ClickPlanner, ScrollPlanner
 from _framework.workflow import find_row_button, find_text, level_of
 
@@ -18,6 +20,14 @@ class ScreenTests(unittest.TestCase):
 
     def classify(self, *items):
         return self.wf.classify(list(items))
+
+    def test_active_battle_uses_full_frame_fast_path(self):
+        items = [item('12', .47, .02, .03, .02), item('取消', .93, .91, .04, .03)]
+        with patch('mijing.ocr', return_value=items), \
+                patch('mijing.region_ocr', side_effect=AssertionError('ROI OCR should be skipped')):
+            obs, _ = recognize(Image.new('RGB', (960, 720)), self.wf, active=True)
+        self.assertEqual(obs['state'], 'battle')
+        self.assertEqual(obs['source'], 'battle_fast_ocr')
 
     def test_priority_menu_over_instance(self):
         # 18关-style frame: instance info panel AND fight menu visible → menu wins

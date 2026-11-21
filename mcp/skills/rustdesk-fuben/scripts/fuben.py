@@ -11,6 +11,7 @@ as the safety net when no popup is found."""
 from __future__ import annotations
 
 import argparse
+import functools
 import asyncio
 import base64
 import datetime
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import time
 
+import numpy as np
 from PIL import Image, ImageStat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -42,6 +44,11 @@ from _framework.workflow import (ClickEntry, ClickPoint, ClickText, Node,
                                  Screen, Workflow, find_text)
 
 DEFAULT_OCR_BACKEND = 'rapidocrlite-metal'
+
+
+class StaleScreenshot(RuntimeError):
+    pass
+
 
 TOP = (0, 0, 1, .13)
 MAP = (.04, 0, .18, .12)
@@ -261,6 +268,40 @@ def art_distance(first, second):
     return sum(abs(x-y) for x, y in zip(a, b))/len(a)
 
 
+@functools.lru_cache(maxsize=1)
+def stamp_template():
+    path = Path(__file__).resolve().parents[1]/'assets/cleared-stamp.pgm'
+    with Image.open(path) as template:
+        return np.asarray(template.convert('L')) > 127
+
+
+def matches_stamp(band):
+    # Compare only green ink. Card artwork and the pale stamp background vary.
+    r, g, b = np.asarray(band.resize((78, 61), Image.Resampling.BILINEAR),
+                         dtype=np.int16).transpose(2, 0, 1)
+    ink = (g > r+45) & (g > b+40)
+    template = stamp_template()
+    h, w = template.shape
+    patches = np.lib.stride_tricks.sliding_window_view(ink, (h, w))
+    overlap = (patches & template).sum(axis=(-2, -1))
+    union = patches.sum(axis=(-2, -1)) + template.sum() - overlap
+    return bool(np.any(overlap >= .72*union))
+
+
+def cleared_stamp(image, button):
+    center = button['x'] + button['w']/2
+    band = image.crop((round((center-.015)*image.width), round(.61*image.height),
+                       round((center+.105)*image.width), round(.735*image.height))).convert('RGB')
+    green = sum(g > r+45 and g > b+40 for r, g, b in band.getdata())
+    if green < band.width*band.height*.025:
+        return False
+    if matches_stamp(band):
+        return True
+    level = band.rotate(-15, Image.Resampling.BICUBIC, expand=True)
+    words = ocr(level.resize((level.width*3, level.height*3)))
+    return any('已通关' in item['text'] and item['score'] >= .45 for item in words)
+
+
 def normal_card(image, items, state):
     cleared = state.get('cleared_normal_cards', [])
     if len(cleared) != state['normal']:
@@ -268,7 +309,7 @@ def normal_card(image, items, state):
     for button in enter_buttons(items):
         art = card_art(image, button)
         if all(art_distance(art, previous) > 24
-               for previous in cleared + state.get('skip_normal_cards', [])):
+               for previous in cleared + state.get('skip_normal_cards', [])) and not cleared_stamp(image, button):
             return button, art
     return None
 
@@ -348,7 +389,7 @@ def dialog_option(items):
     for it in items:
         t = re.sub(r'\s', '', it['text'])
         cy = it['y']+it['h']/2
-        if (len(t) >= 3 and it['score'] >= .4 and '选择要做的事' not in t
+        if (len(t) >= 2 and it['score'] >= .4 and '选择要做的事' not in t
                 and pb+.03 <= cy <= pb+.18 and it['x']+it['w']/2 >= .64
                 and it['w'] >= .03):
             if best is None or it['score'] > best['score']:
@@ -459,6 +500,20 @@ def topbar_strip_items(img, y_hint):
 def recognize(img, wf, anchors=None, active=False, cache=None):
     started = time.monotonic()
     read = cache.read if cache is not None else region_ocr
+    if active and anchors is not None:
+        quick_items = ocr(img)
+        if wf.classify(quick_items) == 'battle':
+            return dict(state='battle', source='battle_fast_ocr', map_position=None,
+                        dungeon_tab=None,
+                        recognition_seconds=round(time.monotonic()-started, 4)), quick_items
+        if wf.classify(quick_items) == 'unknown' and anchors.matches(img):
+            overlay_cues = (('跳过剧情', SKIP), ('请选择要做的事', DLG_HEAD),
+                            ('请选择要做的事', BAI_HEAD), ('指引', PANEL_HEAD),
+                            ('点击屏幕继续', REWARD_TXT), ('副本已完成', DTASK_STEP))
+            if not any(text_hits(quick_items, text, box) for text, box in overlay_cues):
+                return dict(state='battle', source='local_battle_anchors',
+                            map_position=None, dungeon_tab=None,
+                            recognition_seconds=round(time.monotonic()-started, 4)), quick_items
     items = []
     for box in (WAIT_TXT, PANEL_HEAD, BAI_HEAD, BAI_FIRST, DTAB_KNIGHT, DTAB_NORMAL,
                 DPANEL_HEAD, DBUTTONS, DLG_HEAD, DLG_OPT, REWARD_TXT, DTASK_STEP,
@@ -494,7 +549,15 @@ def recognize(img, wf, anchors=None, active=False, cache=None):
         if not any(text_hits(items, t, b) for t, b in (
                 ('跳过剧情', SKIP), ('请选择要做的事', DLG_HEAD), ('请选择要做的事', BAI_HEAD))):
             state, source = 'battle', 'local_battle_anchors'
-    return dict(state=state, source=source, map_position=map_position(items),
+    normal_name = None
+    if state == 'dungeon_done':
+        titles = read(img, (.70, .12, .30, .22), 3)
+        for title in titles:
+            match = re.fullmatch(r'([一-龥]{2,10})[·•.－-]普通', title['text'])
+            if match and title['score'] >= .65:
+                normal_name = match[1]
+                break
+    return dict(state=state, source=source, normal_name=normal_name, map_position=map_position(items),
                 dungeon_tab=selected_dungeon_tab(img) if state == 'dungeon_panel' else None,
                 recognition_seconds=round(time.monotonic()-started, 4)), items
 
@@ -512,9 +575,9 @@ def make_state(knight_target, normal_target):
                 active=False)
 
 
-def cleanup_frames(output):
+def cleanup_frames(output, keep_latest):
     for path in output.glob('*.png'):
-        if not path.name.endswith(('-before.png', '-after.png')):
+        if path.name not in keep_latest and not path.name.endswith(('-before.png', '-after.png')):
             path.unlink()
 
 
@@ -558,6 +621,9 @@ def close_run(s, now):
     """Count the finished dungeon and reset the between-run bookkeeping."""
     kind = s.get('entering') or next_target(s) or 'knight'
     if kind == 'normal':
+        name = s.pop('finishing_normal_name', None)
+        if name:
+            s.setdefault('cleared_normal_names', []).append(name)
         card = s.pop('active_normal_card', None)
         if card is not None:
             s.setdefault('cleared_normal_cards', []).append(card)
@@ -724,6 +790,14 @@ def advance(s, obs, items, now, wf, cfg, execute=True, rng=None):
         if state == 'reward':
             return 'close_reward'
         if state == 'dungeon_done':
+            if (s.get('entering') or next_target(s)) == 'normal':
+                name = obs.get('normal_name')
+                if not name or name in s.get('cleared_normal_names', []):
+                    s['warning'] = 'normal dungeon title unreadable or already counted'
+                    if name or s['streak'] >= 5:
+                        s['paused'] = s['warning']
+                    return None
+                s['finishing_normal_name'] = name
             return 'finish_dungeon'
         if state == 'npc_dialog':
             # The screen signature IS the gate (prompt 请选择要做的事). The
@@ -732,11 +806,10 @@ def advance(s, obs, items, now, wf, cfg, execute=True, rng=None):
             return 'dialog_confirm'
         if state == 'normal':
             # The finish click teleports to the city; if the gray box was
-            # missed entirely, a sustained city view still closes the run.
+            # missed entirely, the city alone cannot confirm completion.
             s.setdefault('city_since', now)
             if now-s['city_since'] > cfg.get('assist_grace', 60):
-                s['recovered'] = 'missed_dungeon_end'
-                close_run(s, now)
+                s['paused'] = 'returned to city without confirmed dungeon completion'
             return None
         if state == 'dungeon_map':
             if text_hits(items, '跳过剧情', SKIP):
@@ -946,7 +1019,7 @@ async def run(args):
         if not dims or list(map(int, dims.groups())) != win.get('native_resolution', cfg['native_resolution']):
             raise RuntimeError('Resolution changed; recalibrate')
         if 'stale=True' in note:
-            raise RuntimeError('Stale screenshot; no input allowed')
+            raise StaleScreenshot('Stale screenshot; no input allowed')
         blob = next(c.data for c in content if c.type == 'image')
         image = Image.open(io.BytesIO(base64.b64decode(blob))).convert('RGB')
         if image.size != (w, h):
@@ -1176,9 +1249,8 @@ async def run(args):
         box = (tuple(target[k] for k in ('x', 'y', 'w', 'h')) if target is not None
                else tuple(node.act.box))
         if action == 'open_activity' and target is not None:
-            # 活动/排行 are adjacent and OCR often merges them into one wide
-            # item; sampling the left half keeps the click off the leaderboard.
-            box = (box[0], box[1], box[2]*.45, box[3])
+            activity_x = next(x for text, x in TOPBAR_ANCHORS if text == '活动')
+            box = (activity_x-.022, TOPBAR_Y-.026, .044, .052)
         px, py = planner.point(win['name']+':'+action, box, (w, h))
         before = shot_name(win['name'], action+'-before')
         image.save(args.output/before)
@@ -1283,7 +1355,11 @@ async def run(args):
                         if s.get('paused') or next_target(s) is None:
                             continue
                         try:
-                            image = await capture(win)
+                            try:
+                                image = await capture(win)
+                            except StaleScreenshot:
+                                event(window=win['name'], stale_retry=True, pending=s.get('pending'))
+                                image = await capture(win)
                             image.save(args.output/f"latest-{win['name']}.png")
                             obs, items = await asyncio.to_thread(recognize, image, wf, anchors[i], s['active'], cache=caches[i])
                             if obs['state'] == 'battle' and obs['source'] != 'local_battle_anchors':
@@ -1351,7 +1427,9 @@ async def run(args):
                     if shared:
                         budget = 45
                     if summary['loop_seconds'] > budget:
-                        raise RuntimeError('Loop exceeded observation budget; inspect latency')
+                        raise RuntimeError(
+                            f"Observation loop took {summary['loop_seconds']:.2f}s "
+                            f"(budget {budget}s)")
                     if all(s.get('paused') or next_target(s) is None for s in states):
                         summary['status'] = ('complete' if all(next_target(s) is None for s in states)
                                              else 'paused')
@@ -1360,13 +1438,17 @@ async def run(args):
                 if summary['status'] == 'running':
                     summary['status'] = 'stopped'
     except (Exception, BaseExceptionGroup) as exc:
+        while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+            exc = exc.exceptions[0]
         summary.update(status='stopped' if stopping() else 'paused', error=str(exc))
         event(error=str(exc))
     finally:
         if worker is not None:
             worker.cancel()
         persist()
-        cleanup_frames(args.output)
+        keep_latest = {f"latest-{win['name']}.png" for win, state in zip(cfg['windows'], states)
+                       if summary['status'] == 'paused' or state.get('paused')}
+        cleanup_frames(args.output, keep_latest)
         if viewer and viewer.poll() is None:
             viewer.terminate()
         for lock in locks:

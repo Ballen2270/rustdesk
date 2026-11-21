@@ -37,6 +37,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))  # mcp/skills, for _fr
 from _framework.artifacts import event_logger, save, shot_name
 from _framework.humanize import ClickPlanner, ScrollPlanner
 from _framework.session import worker_connections, load_spec, lease_keeper, make_call, open_session
+from _framework.ocr_cache import RegionOCRCache
 from _framework.vision import BattleAnchors, VisionUnavailable, ocr, region_ocr
 from _framework.worker_locks import device_locks, input_transaction, require_gateways, reserve_window, validate_shared
 from _framework.window_targets import covered_fraction, locate_targets
@@ -249,11 +250,12 @@ def build_workflow(cfg):
     return MenpaiWorkflow(build_screens(), nodes)
 
 
-def recognize(img, wf, anchors=None, active=False):
+def recognize(img, wf, anchors=None, active=False, cache=None):
     """Band OCR cascade → classification. Zooms: task entry at 2x (small
     text, N/14 digits), activity rows at 2x, menu options at 2x, full-frame
     fallback, then anchors (maintain battle only)."""
     started = time.monotonic()
+    read = cache.read if cache is not None else region_ocr
     # Pixel-first battle maintenance: once a battle is confirmed, its fixed
     # UI anchors decide "still fighting" with zero OCR. Every Vision request
     # compiles an ANE program, and sustained request pressure exhausts the
@@ -265,41 +267,37 @@ def recognize(img, wf, anchors=None, active=False):
         obs = dict(state='battle', source='local_battle_anchors', task_n=None,
                    task_total=None, recognition_seconds=round(time.monotonic()-started, 4))
         return obs, []
-    items = region_ocr(img, TOP_BAR)
+    items = read(img, TOP_BAR)
     if not any(t in it['text'] for it in items for t in ('活动', '排行', '指引')):
         # Apple Vision flaks on the busy top strip per frame — total whiffs
         # (2026-11-16 20:47 live) and partial ones where clock/city read but
         # the whole button row garbles (21:00 live). The @2x zoom recovers
         # the anchor labels both classification and the startup alignment
         # guard need; without them the guard pauses an aligned window.
-        items = region_ocr(img, TOP_BAR, 2)
-    items += region_ocr(img, MENU_HEAD)
-    items += region_ocr(img, MENU_OPTS)
-    items += region_ocr(img, TASK_BOX)
+        items = read(img, TOP_BAR, 2)
+    items += read(img, MENU_HEAD)
+    items += read(img, MENU_OPTS)
+    items += read(img, TASK_BOX)
     source = 'bands'
     state = wf.classify(items)
     if state in ('normal', 'task_protector', 'task_claim'):
-        items += region_ocr(img, TASK_BOX, 2)
+        items += read(img, TASK_BOX, 2)
         state = wf.classify(items)
     if state == 'activity_panel':
-        items += region_ocr(img, LIST_AREA, 2)
+        items += read(img, LIST_AREA, 2)
         state = wf.classify(items)
     if state == 'unknown':
-        items += region_ocr(img, MENU_OPTS, 2)
+        items += read(img, MENU_OPTS, 2)
         state = wf.classify(items)
     if state == 'unknown':
         # Icon-only battle toolbars (small windows): zoom the 取消 slot so its
         # OCR confidence clears the battle_hits threshold.
-        items += region_ocr(img, CANCEL_BOX, 2)
+        items += read(img, CANCEL_BOX, 2)
         state = wf.classify(items)
     if state == 'unknown':
         items += ocr(img)
         state = wf.classify(items)
         source = 'full_ocr_fallback'
-    # Learned anchors can only maintain an already-confirmed battle.
-    if state == 'unknown' and active and anchors is not None and anchors.matches(img):
-        state = 'battle'
-        source = 'local_battle_anchors'
     task_n, task_total = task_n_of(items)
     obs = dict(state=state, source=source, task_n=task_n, task_total=task_total,
                recognition_seconds=round(time.monotonic()-started, 4))
@@ -517,6 +515,8 @@ async def run(args):
                    chain=False, task_n=None, task_total=None, ended=None, fresh=True)
               for n in cfg.get('initial_counts', [0]*len(cfg['windows']))]
     anchors = [BattleAnchors() for _ in cfg['windows']]
+    caches = [RegionOCRCache(region_ocr) if cfg.get('ocr_cache', True) else None
+              for _ in cfg['windows']]
     summary = dict(mode='execute' if args.execute else 'observe', status='starting',
                    games=rounds, config=cfg, windows=states)
     event = event_logger(args.output)
@@ -725,7 +725,7 @@ async def run(args):
                     img.save(args.output/f"latest-{win['name']}.png")
                     try:
                         obs, items = await asyncio.to_thread(
-                            recognize, img, wf, anchors[i], s.get('active', False))
+                            recognize, img, wf, anchors[i], s.get('active', False), caches[i])
                     except VisionUnavailable:
                         # Engine-wide outage (e5rt): recognition is
                         # unavailable, not wrong. Freeze pending timeouts,

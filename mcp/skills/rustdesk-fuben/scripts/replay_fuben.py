@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from _framework.workflow import ClickPoint
 from fuben import (FubenWorkflow, build_screens, build_workflow, detect_ready_popups,
-                   dialog_option, enter_button, recognize, task_row, unique_text,
+                   dialog_option, enter_button, normal_card, recognize, task_row, unique_text,
                    wildcard_row)
 
 EXPECTED = {1: 'normal', 2: 'activity_panel', 3: 'baixiao_menu', 4: 'dungeon_panel',
@@ -26,7 +26,7 @@ EXPECTED = {1: 'normal', 2: 'activity_panel', 3: 'baixiao_menu', 4: 'dungeon_pan
             26: 'dungeon_panel', 15: frozenset(('unknown', 'battle'))}
 
 
-def target_for(node, items):
+def target_for(node, items, image, tab):
     if node.id == 'join_dungeon':
         return wildcard_row(items)[1]
     if node.id == 'advance_task':
@@ -38,7 +38,10 @@ def target_for(node, items):
                 dict(text='(fixed box)', score=1.0,
                      **dict(zip(('x', 'y', 'w', 'h'), node.act.box))))
     if node.id == 'enter_dungeon':
-        return enter_button(items)
+        if tab == 'normal':
+            card = normal_card(image, items, {'normal': 0})
+            return card[0] if card else None
+        return enter_button(items) if tab == 'knight' else None
     if isinstance(node.act, ClickPoint):
         return dict(text='(fixed box)', score=1.0,
                     **dict(zip(('x', 'y', 'w', 'h'), node.act.box)))
@@ -70,7 +73,7 @@ def main():
                 # one legitimately expose no skip target.
                 if node.id == 'skip_story' and not any('跳过剧情' in it['text'] for it in items):
                     continue
-                actions.append(dict(action=node.id, target=target_for(node, items)))
+                actions.append(dict(action=node.id, target=target_for(node, items, image, obs.get('dungeon_tab'))))
             wanted = expected if isinstance(expected, frozenset) else {expected}
             ok = obs['state'] in wanted and all(a['target'] is not None for a in actions)
             row = dict(file=path.name, variant=variant,

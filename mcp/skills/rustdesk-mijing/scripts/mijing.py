@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 
 from PIL import Image
 
@@ -30,6 +31,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))  # mcp/skills, for _fr
 from _framework.artifacts import event_logger, save, shot_name
 from _framework.humanize import ClickPlanner, ScrollPlanner
 from _framework.session import worker_connections, load_spec, lease_keeper, make_call, open_session
+from _framework.ocr_cache import RegionOCRCache
 from _framework.vision import BattleAnchors, ocr, region_ocr
 from _framework.worker_locks import device_locks, input_transaction, require_gateways, reserve_window, validate_shared
 from _framework.window_targets import locate_targets
@@ -44,6 +46,7 @@ PANEL_TITLE = (0.25, 0.06, 0.55, 0.16)  # 活动 / 秘境降妖 panel titles
 RIGHT_MID = (0.60, 0.28, 0.40, 0.32)   # instance info panel, menu titles
 RIGHT_LOW = (0.60, 0.55, 0.40, 0.36)   # menu buttons, 继续挑战, 取消
 LIST_AREA = (0.20, 0.17, 0.78, 0.52)   # activity entry rows
+ACTIVITY_COLUMNS = ((0.20, 0.17, 0.378, 0.52), (0.578, 0.17, 0.402, 0.52))
 LEVEL_LINE = (0.66, 0.34, 0.34, 0.15)  # 第N关 line (zoom target)
 MENU_MIJING = (0.66, 0.40, 0.34, 0.16)  # 云乐游 menu 秘境降妖 option
 ROUND_BOX = (0.42, 0.0, 0.16, 0.12)
@@ -135,32 +138,65 @@ def build_workflow(cfg):
     return MijingWorkflow(build_screens(), nodes)
 
 
-def recognize(img, wf, anchors=None, active=False):
+def find_activity_entry(img, items, act):
+    # Each row has two independent cards with their own 参加 button.
+    target = find_text(items, act.entry, act.search_box)
+    if target is None:
+        items = [*items, *(item for column in ACTIVITY_COLUMNS
+                           for item in region_ocr(img, column, 3))]
+        target = find_text(items, act.entry, act.search_box)
+    if target is None:
+        return None, None
+    for column in ACTIVITY_COLUMNS:
+        if _center_in(target, column):
+            _, button = find_row_button(items, act.entry, act.button, column)
+            return target, button
+    return target, None
+
+
+def recognize(img, wf, anchors=None, active=False, cache=None):
     """Band OCR cascade → classification. Zooms: activity rows at 2x, level
     line at 3x, full-frame fallback, then anchors (maintain battle only)."""
     started = time.monotonic()
-    items = region_ocr(img, TOP_BAR)
-    items += region_ocr(img, LEFT_TABS)
-    items += region_ocr(img, RIGHT_MID)
-    items += region_ocr(img, RIGHT_LOW)
+    read = cache.read if cache is not None else region_ocr
+    quick_items = None
+    if active:
+        quick_items = ocr(img)
+        if wf.classify(quick_items) == 'battle':
+            return dict(state='battle', source='battle_fast_ocr', level=None,
+                        recognition_seconds=round(time.monotonic()-started, 4)), quick_items
+    items = read(img, TOP_BAR)
+    items += read(img, LEFT_TABS)
+    items += read(img, RIGHT_MID)
+    items += read(img, RIGHT_LOW)
     source = 'bands'
     state = wf.classify(items)
+    menu_visible = False
+    if state in ('normal', 'unknown') and _contains(items, '规则说明', RIGHT_LOW):
+        items += read(img, (0.68, 0.34, 0.30, 0.40), 2)
+        menu_visible = (_contains(items, '请选择要做的事', RIGHT_MID)
+                        and _contains(items, '规则说明', RIGHT_LOW))
+        if menu_visible:
+            items += read(img, (0.69, 0.435, 0.27, 0.076), 3)
+        state = wf.classify(items)
     if state == 'activity_panel':
-        items += region_ocr(img, LIST_AREA, 2)
+        items += read(img, LIST_AREA, 2)
         state = wf.classify(items)
     if state == 'in_instance' and level_of(items) is None:
-        items += region_ocr(img, LEVEL_LINE, 3)
+        items += read(img, LEVEL_LINE, 3)
         state = wf.classify(items)
     if state == 'unknown':
-        items += region_ocr(img, RIGHT_LOW, 2)  # small button text (继续/挑战)
+        items += read(img, RIGHT_LOW, 2)  # small button text (继续/挑战)
         state = wf.classify(items)
     if state == 'unknown':
-        items += region_ocr(img, TOP_BAR, 2)
+        items += read(img, TOP_BAR, 2)
         state = wf.classify(items)
     if state == 'unknown':
-        items += ocr(img)
+        items += quick_items if quick_items is not None else ocr(img)
         state = wf.classify(items)
         source = 'full_ocr_fallback'
+    if menu_visible and state == 'normal':
+        state = 'unknown'
     # Learned anchors can only maintain an already-confirmed battle.
     if state == 'unknown' and active and anchors is not None and anchors.matches(img):
         state = 'battle'
@@ -317,6 +353,8 @@ async def run(args):
                    inst_since=None, inst_level=None, battle_seen=False, fresh=True)
               for n in cfg.get('initial_counts', [0]*len(cfg['windows']))]
     anchors = [BattleAnchors() for _ in cfg['windows']]
+    caches = [RegionOCRCache(region_ocr) if cfg.get('ocr_cache', True) else None
+              for _ in cfg['windows']]
     summary = dict(mode='execute' if args.execute else 'observe', status='starting',
                    games=rounds, config=cfg, windows=states)
     event = event_logger(args.output)
@@ -400,7 +438,7 @@ async def run(args):
                 return None
             box, button = (item['x'], item['y'], item['w'], item['h']), act.button
         elif isinstance(act, ClickEntry):
-            target, btn = find_row_button(check_items, act.entry, act.button, act.search_box)
+            target, btn = await asyncio.to_thread(find_activity_entry, check_img, check_items, act)
             if btn is not None:
                 box, button = (btn['x'], btn['y'], btn['w'], btn['h']), 'left'
             elif target is None:
@@ -451,7 +489,7 @@ async def run(args):
                     img = await capture(win)
                     img.save(args.output/f"latest-{win['name']}.png")
                     obs, items = await asyncio.to_thread(
-                        recognize, img, wf, anchors[i], s.get('active', False))
+                        recognize, img, wf, anchors[i], s.get('active', False), caches[i])
                     now = time.monotonic()
                     if not s.get('initialized'):
                         if obs['state'] != 'normal':
@@ -542,6 +580,7 @@ async def run(args):
     except (Exception, BaseExceptionGroup) as exc:
         summary.update(status='stopped' if stopping() else 'paused', error=str(exc))
         event(error=str(exc))
+        traceback.print_exc()
     finally:
         persist()
         if viewer_proc and viewer_proc.poll() is None:

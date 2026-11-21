@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from zhuagui import (CONFIRM, MODAL, TASK, ZhuaguiWorkflow, advance, begin_action,
-                    build_screens, build_workflow, entry_scroll_delta, make_state, map_position,
+                    build_screens, build_workflow, entry_scroll_delta, ghost_task_target, make_state, map_position,
                     row_button, snap_from_anchors, targets, titlebar_runs, validate,
                     cleanup_frames, unique_text, ACTIVITY, DIALOG_TAP)
 
@@ -26,13 +26,22 @@ def obs(state, n=None, pos=None):
                 map_position=pos)
 
 
+class GhostTaskTarget(unittest.TestCase):
+    def test_task_progress_disambiguates_ghost_text(self):
+        title = item('捉鬼（1/10）', .79, .21)
+        detail = item('捉鬼任务提示', .79, .26)
+        self.assertIsNone(unique_text([title, detail], '捉鬼', TASK))
+        self.assertEqual(ghost_task_target([title, detail], 1, 10), title)
+        self.assertIsNone(ghost_task_target([title, detail], 2, 10))
+
+
 class Policy(unittest.TestCase):
     def setUp(self):
         self.wf = build_workflow(CFG)
         self.s = make_state(2)
         self.s['initialized'] = True
         self.rng = Mock()
-        self.rng.uniform.return_value = 30
+        self.rng.uniform.return_value = 20
 
     def step(self, state, t, n=None, pos=None):
         return advance(self.s, obs(state, n, pos), t, self.wf, CFG, rng=self.rng)
@@ -74,24 +83,24 @@ class Policy(unittest.TestCase):
             self.step('round_done', t)
         self.assertEqual(self.s['count'], 1)
 
-    def test_continuation_waits_thirty_seconds_and_samples_once(self):
+    def test_continuation_waits_sampled_delay_and_samples_once(self):
         self.claimed()
         self.step('battle', 3)
-        for t in (4, 5, 20, 33.99):
+        for t in (4, 5, 20, 23.99):
             self.assertIsNone(self.step('round_done', t))
-        self.assertEqual(self.step('round_done', 34), 'continue_round')
-        self.rng.uniform.assert_called_once_with(10, 40)
-        self.assertEqual(self.s['continue_at'], 34)
+        self.assertEqual(self.step('round_done', 24), 'continue_round')
+        self.rng.uniform.assert_called_once_with(0, 20)
+        self.assertEqual(self.s['continue_at'], 24)
 
     def test_maximum_wait_and_unknown_frame_do_not_reset_deadline(self):
-        self.rng.uniform.return_value = 150
+        self.rng.uniform.return_value = 20
         self.claimed()
         self.step('battle', 3)
         self.step('round_done', 4)
         self.step('unknown', 20)
-        self.assertIsNone(self.step('round_done', 153.99))
-        self.assertEqual(self.step('round_done', 154), 'continue_round')
-        self.rng.uniform.assert_called_once_with(10, 40)
+        self.assertIsNone(self.step('round_done', 23.99))
+        self.assertEqual(self.step('round_done', 24), 'continue_round')
+        self.rng.uniform.assert_called_once_with(0, 20)
 
     def test_windows_wait_independently_without_blocking_other_actions(self):
         self.claimed()
@@ -103,26 +112,26 @@ class Policy(unittest.TestCase):
         self.assertEqual(advance(other, obs('claim_menu'), 6, self.wf, CFG, rng=self.rng), 'claim_task')
         begin_action(other, 'claim_task', 6)
         advance(other, obs('battle'), 7, self.wf, CFG, rng=self.rng)
-        self.rng.uniform.return_value = 150
+        self.rng.uniform.return_value = 10
         advance(other, obs('round_done'), 8, self.wf, CFG, rng=self.rng)
-        self.assertEqual(self.step('round_done', 34), 'continue_round')
-        self.assertIsNone(advance(other, obs('round_done'), 34, self.wf, CFG, rng=self.rng))
-        self.assertEqual(other['continue_at'], 158)
+        self.assertEqual(self.step('round_done', 24), 'continue_round')
+        self.assertIsNone(advance(other, obs('round_done'), 17.99, self.wf, CFG, rng=self.rng))
+        self.assertEqual(other['continue_at'], 18)
 
     def test_new_round_gets_new_wait(self):
         self.s['target'] = 3
         self.claimed()
         self.step('battle', 3)
         self.step('round_done', 4)
-        self.assertEqual(self.step('round_done', 34), 'continue_round')
-        begin_action(self.s, 'continue_round', 34)
-        self.step('claim_menu', 35)
-        begin_action(self.s, 'claim_task', 36)
+        self.assertEqual(self.step('round_done', 24), 'continue_round')
+        begin_action(self.s, 'continue_round', 24)
+        self.step('claim_menu', 25)
+        begin_action(self.s, 'claim_task', 26)
         self.assertNotIn('continue_at', self.s)
-        self.step('battle', 37)
-        self.rng.uniform.return_value = 90
-        self.step('round_done', 38)
-        self.assertEqual(self.s['continue_at'], 128)
+        self.step('battle', 27)
+        self.rng.uniform.return_value = 10
+        self.step('round_done', 28)
+        self.assertEqual(self.s['continue_at'], 38)
         self.assertEqual(self.rng.uniform.call_count, 2)
 
     def test_second_round_requires_fresh_combat(self):

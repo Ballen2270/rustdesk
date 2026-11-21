@@ -283,7 +283,7 @@ async def grab_frame(repo, device):
             await asyncio.wait_for(session.initialize(), 30)
             result = await asyncio.wait_for(
                 session.call_tool('screenshot', {'device': device, 'format': 'png', 'max_width': 2560}), 12)
-            if result.is_error:
+            if getattr(result, 'is_error', getattr(result, 'isError', False)):
                 raise SystemExit(f'screenshot failed: {result.content}')
             blob = next(c.data for c in result.content if c.type == 'image')
             return Image.open(io.BytesIO(base64.b64decode(blob))).convert('RGB')
