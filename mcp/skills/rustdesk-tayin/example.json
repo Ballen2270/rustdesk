@@ -1,0 +1,8 @@
+{
+  "device": "pc3",
+  "native_resolution": [1920, 1080],
+  "windows": [
+    {"name": "w4", "rect": [1, 548, 653, 492]},
+    {"name": "w2", "rect": [651, 32, 651, 490]}
+  ]
+}
