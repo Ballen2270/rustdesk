@@ -371,14 +371,14 @@ config = "{dev3}"
 
     server = rustdesk_mcp.server
     before = set(server._tool_manager._tools)
-    check("single-device mode has 14 tools", len(before) == 14, str(sorted(before)))
+    check("single-device mode has 15 tools", len(before) == 15, str(sorted(before)))
 
     fleet2 = bridge_fleet.run_fleet_server(server)
     after = set(server._tool_manager._tools)
-    check("fleet registers 16 tools", len(after) == 16, str(sorted(after)))
+    check("fleet registers 17 tools", len(after) == 17, str(sorted(after)))
     check("fleet adds list_devices/keep_alive", {"list_devices", "keep_alive"} <= after)
     bad = [
-        n for n in ("click", "status", "screenshot", "tap_text", "type_text", "wait")
+        n for n in ("click", "drag_path", "status", "screenshot", "tap_text", "type_text", "wait")
         if "device" not in inspect.signature(server._tool_manager._tools[n].fn).parameters
     ]
     check("same-name tools swapped to device-scoped versions", not bad, str(bad))

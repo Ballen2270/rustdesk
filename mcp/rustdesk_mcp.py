@@ -805,6 +805,13 @@ async def drag(x1: int, y1: int, x2: int, y2: int) -> str:
 
 
 @server.tool()
+async def drag_path(points: list[list[int]]) -> str:
+    """Hold left through 2–512 native [x,y] points, releasing only at the end."""
+    await to_thread.run_sync(_ipc_json_call, {"cmd": "drag_path", "points": points})
+    return f"dragged through {len(points)} points"
+
+
+@server.tool()
 async def scroll(x: int, y: int, dy: int = 0, dx: int = 0) -> str:
     """Scroll the mouse wheel at position (x, y). One unit is one wheel notch;
     dy > 0 scrolls toward the bottom of the page, dx > 0 scrolls right."""

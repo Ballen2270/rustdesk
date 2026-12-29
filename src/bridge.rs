@@ -612,6 +612,14 @@ fn handle_conn(stream: TcpStream, state: Arc<BridgeState>) -> std::io::Result<()
                 let msg = format!("{{\"ok\":true,\"x\":{tx},\"y\":{ty}}}");
                 write_msg(&mut writer, 0x01, msg.as_bytes())?;
             }
+            "drag_path" => {
+                if let Some((x, y)) = drag_path(&state.session, &req["points"]) {
+                    *state.mouse.lock().unwrap() = (x, y);
+                    write_msg(&mut writer, 0x01, b"{\"ok\":true}")?;
+                } else {
+                    write_msg(&mut writer, 0x01, br#"{"ok":false,"err":"invalid or oversized drag path"}"#)?;
+                }
+            }
             "drag" => {
                 let get = |k: &str| req.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let (x2, y2) = (get("x2"), get("y2"));
@@ -897,4 +905,38 @@ fn humanized_drag(session: &Session<BridgeHandler>, x1: i32, y1: i32, x2: i32, y
     }
     std::thread::sleep(Duration::from_millis(rng.range(30, 80) as u64));
     session.send_mouse(left_up(), x2, y2, false, false, false, false);
+}
+
+fn drag_path(session: &Session<BridgeHandler>, points: &serde_json::Value) -> Option<(i32, i32)> {
+    let raw = points.as_array()?;
+    if !(2..=512).contains(&raw.len()) {
+        return None;
+    }
+    let points: Vec<[u16; 2]> = serde_json::from_value(points.clone()).ok()?;
+    // Validate the whole gesture before pressing. Bound travel to fit the MCP deadline.
+    let mut moves = Vec::new();
+    for pair in points.windows(2) {
+        let [x, y] = pair[0].map(i32::from);
+        let [end_x, end_y] = pair[1].map(i32::from);
+        let (dx, dy) = (end_x - x, end_y - y);
+        let steps = (dx.abs().max(dy.abs()) + 3) / 4;
+        if moves.len() + steps as usize > 640 {
+            return None;
+        }
+        for step in 1..=steps {
+            moves.push((x + dx * step / steps, y + dy * step / steps));
+        }
+    }
+    let &(end_x, end_y) = moves.last()?;
+    let [x, y] = points[0].map(i32::from);
+    session.send_mouse(MOUSE_TYPE_MOVE, x, y, false, false, false, false);
+    std::thread::sleep(Duration::from_millis(30));
+    session.send_mouse(left_down(), x, y, false, false, false, false);
+    std::thread::sleep(Duration::from_millis(45));
+    for (px, py) in moves {
+        session.send_mouse(MOUSE_TYPE_MOVE, px, py, false, false, false, false);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.send_mouse(left_up(), end_x, end_y, false, false, false, false);
+    Some((end_x, end_y))
 }

@@ -1532,6 +1532,17 @@ def _register_fleet_tools(server: Any, fleet: Fleet) -> None:  # noqa: ANN401 â€
         await to_thread.run_sync(_do)
         return f"[{device}] dragged ({x1}, {y1}) -> ({x2}, {y2})"
 
+    async def drag_path(device: str, points: list[list[int]]) -> str:
+        """Hold left through 2â€“512 native [x,y] points, releasing only at the end."""
+        dev = dev_of(device)
+
+        def _do() -> None:
+            with dev.action():
+                dev.ipc_json({"cmd": "drag_path", "points": points})
+
+        await to_thread.run_sync(_do)
+        return f"[{device}] dragged through {len(points)} points"
+
     async def scroll(device: str, x: int, y: int, dy: int = 0, dx: int = 0) -> str:
         """On the given device, scroll the wheel at (x, y). One unit is one
         wheel notch; dy > 0 scrolls toward the bottom, dx > 0 scrolls right."""
@@ -1607,6 +1618,7 @@ def _register_fleet_tools(server: Any, fleet: Fleet) -> None:  # noqa: ANN401 â€
         (mouse_move, None),
         (click, None),
         (drag, None),
+        (drag_path, None),
         (scroll, None),
         (key, None),
         (type_text, None),
@@ -1619,7 +1631,7 @@ def _register_fleet_tools(server: Any, fleet: Fleet) -> None:  # noqa: ANN401 â€
 # mode replaces every one of them with a device-scoped version.
 SINGLE_DEVICE_TOOLS = (
     "status", "submit_2fa", "restart_bridge", "stop_bridge",
-    "screenshot", "ocr", "tap_text", "mouse_move", "click", "drag",
+    "screenshot", "ocr", "tap_text", "mouse_move", "click", "drag", "drag_path",
     "scroll", "key", "type_text", "wait",
 )
 
