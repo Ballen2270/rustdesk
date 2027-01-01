@@ -59,22 +59,60 @@ constexpr UINT kForceRedrawMaxTries = 25;
 // per call (each nudge re-enters the 100ms resize wait).
 constexpr UINT kForceRedrawCheapTries = 2;
 
-// Re-enters the embedder's OnWindowSizeChanged by nudging the Flutter child
-// window by 1px and back: this resets the resize target and resends the window
-// metrics. Same as BaseFlutterWindow::ForceChildRefresh() on the
-// rustdesk_desktop_multi_window side.
+// A nonzero intermediate width can time out before Flutter resizes its surface.
+// Restoring the old width then leaves that intermediate resize pending. Zero
+// width resends metrics without creating a new resize target, as in the plugin.
 void ForceChildRefresh(HWND child) {
   if (!child) {
     return;
+  }
+  // FancyZones can queue a hide before the Flutter view is reparented.
+  if ((GetWindowLongPtr(child, GWL_STYLE) & WS_VISIBLE) == 0) {
+    ShowWindow(child, SW_SHOWNA);
   }
   RECT rect;
   GetWindowRect(child, &rect);
   LONG width = rect.right - rect.left;
   LONG height = rect.bottom - rect.top;
-  SetWindowPos(child, nullptr, 0, 0, width + 1, height,
+  SetWindowPos(child, nullptr, 0, 0, 0, height,
                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_FRAMECHANGED);
   SetWindowPos(child, nullptr, 0, 0, width, height,
                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_FRAMECHANGED);
+}
+
+// Puts the window above the other ones without activating it. Windows denies
+// SetForegroundWindow() while the user works in another application, and
+// HWND_TOP then leaves the window behind that application.
+void RaiseWithoutActivating(HWND window) {
+  constexpr UINT kFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+  if (!window || window == GetForegroundWindow()) {
+    return;
+  }
+  const bool always_on_top =
+      (GetWindowLongPtr(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+  SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, kFlags);
+  if (!always_on_top) {
+    SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
+  }
+}
+
+// Lets the Dart code of a main or sub window raise the window it runs in.
+void RegisterWindowChannel(flutter::FlutterViewController* controller) {
+  flutter::MethodChannel<> channel(
+      controller->engine()->messenger(), "org.rustdesk.rustdesk/window",
+      &flutter::StandardMethodCodec::GetInstance());
+  // The view gets its top-level window later, so look that up on each call.
+  HWND view = controller->view()->GetNativeWindow();
+  channel.SetMethodCallHandler(
+      [view](const flutter::MethodCall<>& call,
+             std::unique_ptr<flutter::MethodResult<>> result) {
+        if (call.method_name() == "raise") {
+          RaiseWithoutActivating(GetAncestor(view, GA_ROOT));
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
 }
 
 }  // namespace
@@ -142,6 +180,8 @@ bool FlutterWindow::OnCreate() {
       }
     });
 
+  RegisterWindowChannel(flutter_controller_.get());
+
   DesktopMultiWindowSetWindowCreatedCallback([](void *controller) {
     auto *flutter_view_controller =
         reinterpret_cast<flutter::FlutterViewController *>(controller);
@@ -150,6 +190,7 @@ bool FlutterWindow::OnCreate() {
         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));
+    RegisterWindowChannel(flutter_view_controller);
   });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 

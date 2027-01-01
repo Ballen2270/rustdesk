@@ -1,6 +1,13 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+// iOS lacks a reliable NumLock state. Wayland peers don't identify the
+// backend, and requesting NumLock can turn it off on the portal.
+int iosLockModes(int capsLockBit, int numLockBit,
+    {required bool capsLock, required bool isWayland}) {
+  return (capsLock ? 1 << capsLockBit : 0) | (isWayland ? 0 : 1 << numLockBit);
+}
+
 /// Identifies where terminal input originated so paste data can bypass all
 /// keyboard-only transformations.
 enum TerminalInputSource {
@@ -67,7 +74,29 @@ String terminalPastePayload(String text, {required bool bracketedPasteMode}) {
   if (!bracketedPasteMode) {
     return text;
   }
-  return '\x1B[200~$text\x1B[201~';
+  return '\x1B[200~${stripBracketedPasteMarkers(text)}\x1B[201~';
+}
+
+/// Removes bracketed paste markers from pasted text: an end marker inside it
+/// would end the paste early and let the rest run as typed input. A marker is
+/// dropped as soon as it forms at the end of the output, so one reassembled by
+/// removing another goes too, in a single pass over the text.
+String stripBracketedPasteMarkers(String text) {
+  const start = '\x1B[200~', end = '\x1B[201~';
+  if (!text.contains('\x1B')) {
+    return text;
+  }
+  final out = <int>[];
+  for (final unit in text.codeUnits) {
+    out.add(unit);
+    if (unit == 0x7E && out.length >= start.length) {
+      final tail = String.fromCharCodes(out, out.length - start.length);
+      if (tail == start || tail == end) {
+        out.length -= start.length;
+      }
+    }
+  }
+  return String.fromCharCodes(out);
 }
 
 /// Returns whether one-shot Ctrl/Alt may transform and consume this input.
@@ -117,10 +146,11 @@ String prepareTerminalInputPayload(
 
 /// Returns true when a hardware paste shortcut must bypass keyboard modifiers.
 ///
-/// xterm already handles hardware Ctrl/Cmd+V correctly in the common case. Only
-/// intercept while a virtual Ctrl/Alt lock is active, because xterm can emit a
-/// one-character paste as normal text when bracketed paste mode is disabled.
+/// xterm already handles each platform's paste shortcut in the common case.
+/// Only intercept while a virtual Ctrl/Alt lock is active, because xterm can
+/// emit a one-character paste as normal text when bracketed paste mode is off.
 bool shouldHandleTerminalPasteShortcut({
+  required TargetPlatform platform,
   required LogicalKeyboardKey logicalKey,
   required bool isKeyDown,
   required bool isKeyRepeat,
@@ -133,8 +163,18 @@ bool shouldHandleTerminalPasteShortcut({
   if (!modifierLockActive) return false;
   if (!isKeyDown && !isKeyRepeat) return false;
   if (logicalKey != LogicalKeyboardKey.keyV) return false;
-  if (altPressed || shiftPressed) return false;
-  return controlPressed != metaPressed;
+  if (altPressed) return false;
+  switch (platform) {
+    case TargetPlatform.linux:
+      return controlPressed && !metaPressed && shiftPressed;
+    case TargetPlatform.iOS:
+    case TargetPlatform.macOS:
+      return !controlPressed && metaPressed && !shiftPressed;
+    case TargetPlatform.android:
+    case TargetPlatform.fuchsia:
+    case TargetPlatform.windows:
+      return controlPressed && !metaPressed && !shiftPressed;
+  }
 }
 
 /// Returns true when collapsing Row3 should also clear hidden modifier state.

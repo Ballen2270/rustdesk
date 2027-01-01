@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 import 'dart:html' as html;
 
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/shortcut_model.dart';
 
 final _privateConstructorUsedError = UnsupportedError(
     'It seems like you constructed your class using `MyClass._()`. This constructor is only meant to be used by freezed and you are not supposed to need it nor use it.\nPlease check the documentation here for more information: https://github.com/rrousselGit/freezed#adding-getters-and-methods-to-our-models');
@@ -26,6 +27,14 @@ sealed class EventToUI {
     int field0,
     bool field1,
   ) = EventToUI_Texture;
+  const factory EventToUI.cursor({
+    required String id,
+    required int hotx,
+    required int hoty,
+    required int width,
+    required int height,
+    required Uint8List colors,
+  }) = EventToUI_Cursor;
 }
 
 class EventToUI_Event implements EventToUI {
@@ -50,7 +59,60 @@ class EventToUI_Texture implements EventToUI {
   bool get field1 => f1;
 }
 
+class EventToUI_Cursor implements EventToUI {
+  const EventToUI_Cursor({
+    required this.id,
+    required this.hotx,
+    required this.hoty,
+    required this.width,
+    required this.height,
+    required this.colors,
+  });
+  final String id;
+  final int hotx;
+  final int hoty;
+  final int width;
+  final int height;
+  final Uint8List colors;
+}
+
+class CursorShape {
+  final int hotx;
+  final int hoty;
+  final int width;
+  final int height;
+  final Uint8List colors;
+
+  const CursorShape({
+    required this.hotx,
+    required this.hoty,
+    required this.width,
+    required this.height,
+    required this.colors,
+  });
+}
+
 class RustdeskImpl {
+  // The core answers through the callback, before callMethod returns.
+  Future<CursorShape?> sessionGetCursorShape(
+      {required UuidValue sessionId, required String id, dynamic hint}) {
+    final completer = Completer<CursorShape?>();
+    js.context.callMethod('getCursorShape', [
+      id,
+      (int hotx, int hoty, int width, int height, Uint8List? colors) {
+        completer.complete(colors == null
+            ? null
+            : CursorShape(
+                hotx: hotx,
+                hoty: hoty,
+                width: width,
+                height: height,
+                colors: colors));
+      }
+    ]);
+    return completer.future;
+  }
+
   Future<void> stopGlobalEventStream({required String appType, dynamic hint}) {
     throw UnimplementedError("stopGlobalEventStream");
   }
@@ -87,6 +149,7 @@ class RustdeskImpl {
       required String password,
       required bool isSharedPassword,
       String? connToken,
+      required String loginMethod,
       dynamic hint}) {
     return js.context.callMethod('setByName', [
       'session_add_sync',
@@ -94,6 +157,7 @@ class RustdeskImpl {
         'id': id,
         'password': password,
         'is_shared_password': isSharedPassword,
+        'login_method': loginMethod,
         'isFileTransfer': isFileTransfer,
         'isViewCamera': isViewCamera,
         'isTerminal': isTerminal
@@ -762,10 +826,6 @@ class RustdeskImpl {
     throw UnimplementedError("mainGetError");
   }
 
-  bool mainShowOption({required String key, dynamic hint}) {
-    throw UnimplementedError("mainShowOption");
-  }
-
   Future<void> mainSetOption(
       {required String key, required String value, dynamic hint}) {
     js.context.callMethod('setByName', [
@@ -905,8 +965,20 @@ class RustdeskImpl {
   }
 
   String mainGetLocalOption({required String key, dynamic hint}) {
-    return js.context.callMethod('getByName', ['option:local', key]);
+    final v = js.context.callMethod('getByName', ['option:local', key]);
+    if (key == 'lang' && (v == 'pt' || v == 'br')) {
+      return 'pt-br';
+    }
+    return v;
   }
+
+  Future<String> mainStartMcpServer({dynamic hint}) async =>
+      'MCP is only available on desktop';
+
+  Future<void> mainStopMcpServer({dynamic hint}) async {}
+
+  Future<void> mainMcpReply(
+      {required int client, required String body, dynamic hint}) async {}
 
   // Do not return the real environment variables.
   // Use the global variable as the environment variable in web.
@@ -928,6 +1000,28 @@ class RustdeskImpl {
           'option:local',
           jsonEncode({'name': key, 'value': value})
         ]));
+  }
+
+  // Tell the JS-side matcher (flutter/web/js/src/shortcut_matcher.ts) to
+  // use the same platform-filtered bindings as the Flutter matcher, while
+  // keeping unsupported saved bindings in LocalStorage.
+  void mainReloadKeyboardShortcuts({dynamic hint}) {
+    final config = ShortcutModel.config(active: true);
+    js.context.callMethod('reloadShortcuts', [
+      jsonEncode({
+        'enabled': config.enabled,
+        'pass_through': config.passThrough,
+        'bindings': config.bindings,
+      })
+    ]);
+  }
+
+  // Web has no Rust at runtime, so the defaults seed comes from the
+  // [kDefaultShortcutBindings] canonical in shortcut_constants.dart. Parity
+  // with Rust's `default_bindings()` is enforced by tests on both sides
+  // against `flutter/test/fixtures/default_keyboard_shortcuts.json`.
+  String mainGetDefaultKeyboardShortcuts({dynamic hint}) {
+    return jsonEncode(kDefaultShortcutBindings);
   }
 
   String mainGetInputSource({dynamic hint}) {
@@ -1175,7 +1269,22 @@ class RustdeskImpl {
     throw UnimplementedError("cmCheckClientsLength");
   }
 
+  Future<bool> cmStopIfIdle({dynamic hint}) {
+    throw UnimplementedError("cmStopIfIdle");
+  }
+
   Future<void> mainInit({required String appDir, dynamic hint}) {
+    // JS -> Dart shortcut bridge. The matcher in flutter/web/js/src/
+    // shortcut_matcher.ts calls `window.onShortcutTriggered(actionId)` when a
+    // binding fires; route it to the active session's ShortcutModel.
+    // Web uses a JS-side connection, so the event does not arrive through the
+    // native session event stream.
+    js.context['onShortcutTriggered'] = (dynamic action) {
+      if (action is String) {
+        ShortcutModel.onWebTriggered(action);
+      }
+    };
+    mainReloadKeyboardShortcuts();
     return Future.value();
   }
 
@@ -1278,6 +1387,14 @@ class RustdeskImpl {
         () => js.context.callMethod('setByName', ['send_mouse', msg]));
   }
 
+  Future<void> sessionSendMcpMouse(
+      {required UuidValue sessionId,
+      required String grantId,
+      required String msg,
+      dynamic hint}) {
+    throw UnsupportedError('MCP is only supported on desktop');
+  }
+
   Future<void> sessionRestartRemoteDevice(
       {required UuidValue sessionId, dynamic hint}) {
     return Future(() => js.context.callMethod('setByName', ['restart']));
@@ -1375,6 +1492,10 @@ class RustdeskImpl {
   Future<void> cmLoginRes(
       {required int connId, required bool res, dynamic hint}) {
     throw UnimplementedError("cmLoginRes");
+  }
+
+  Future<void> cmCloseConnectionWindow({required int connId, dynamic hint}) {
+    throw UnimplementedError("cmCloseConnectionWindow");
   }
 
   Future<void> cmCloseConnection({required int connId, dynamic hint}) {
@@ -1644,84 +1765,8 @@ class RustdeskImpl {
     throw UnimplementedError("sendUrlScheme");
   }
 
-  Future<void> pluginEvent(
-      {required String id,
-      required String peer,
-      required Uint8List event,
-      dynamic hint}) {
-    throw UnimplementedError("pluginEvent");
-  }
-
-  Stream<EventToUI> pluginRegisterEventStream(
-      {required String id, dynamic hint}) {
-    throw UnimplementedError("pluginRegisterEventStream");
-  }
-
-  String? pluginGetSessionOption(
-      {required String id,
-      required String peer,
-      required String key,
-      dynamic hint}) {
-    throw UnimplementedError("pluginGetSessionOption");
-  }
-
-  Future<void> pluginSetSessionOption(
-      {required String id,
-      required String peer,
-      required String key,
-      required String value,
-      dynamic hint}) {
-    throw UnimplementedError("pluginSetSessionOption");
-  }
-
-  String? pluginGetSharedOption(
-      {required String id, required String key, dynamic hint}) {
-    throw UnimplementedError("pluginGetSharedOption");
-  }
-
-  Future<void> pluginSetSharedOption(
-      {required String id,
-      required String key,
-      required String value,
-      dynamic hint}) {
-    throw UnimplementedError("pluginSetSharedOption");
-  }
-
-  Future<void> pluginReload({required String id, dynamic hint}) {
-    throw UnimplementedError("pluginReload");
-  }
-
-  void pluginEnable({required String id, required bool v, dynamic hint}) {
-    throw UnimplementedError("pluginEnable");
-  }
-
-  bool pluginIsEnabled({required String id, dynamic hint}) {
-    throw UnimplementedError("pluginIsEnabled");
-  }
-
-  bool pluginFeatureIsEnabled({dynamic hint}) {
-    throw UnimplementedError("pluginFeatureIsEnabled");
-  }
-
-  Future<void> pluginSyncUi({required String syncTo, dynamic hint}) {
-    throw UnimplementedError("pluginSyncUi");
-  }
-
-  Future<void> pluginListReload({dynamic hint}) {
-    throw UnimplementedError("pluginListReload");
-  }
-
-  Future<void> pluginInstall(
-      {required String id, required bool b, dynamic hint}) {
-    throw UnimplementedError("pluginInstall");
-  }
-
   bool isSupportMultiUiSession({required String version, dynamic hint}) {
     return versionToNumber(v: version) > versionToNumber(v: '1.2.4');
-  }
-
-  bool isSelinuxEnforcing({dynamic hint}) {
-    return false;
   }
 
   String mainDefaultPrivacyModeImpl({dynamic hint}) {
@@ -1805,6 +1850,10 @@ class RustdeskImpl {
 
   Future<void> mainRemoveTrustedDevices({required String json, dynamic hint}) {
     throw UnimplementedError("mainRemoveTrustedDevices");
+  }
+
+  Future<void> mainRenewTrustedDevices({required String json, dynamic hint}) {
+    throw UnimplementedError("mainRenewTrustedDevices");
   }
 
   Future<void> mainClearTrustedDevices({dynamic hint}) {
@@ -1901,6 +1950,11 @@ class RustdeskImpl {
   }
 
   String mainGetCommonSync({required String key, dynamic hint}) {
+    const prefix = 'resolve-api-server:';
+    if (key.startsWith(prefix)) {
+      return js.context
+          .callMethod('getByName', ['api_server', key.substring(prefix.length)]);
+    }
     throw UnimplementedError("mainGetCommonSync");
   }
 
@@ -1928,6 +1982,9 @@ class RustdeskImpl {
       required String key,
       required String param,
       dynamic hint}) {
+    if (key == 'login_method') {
+      return js.context.callMethod('getByName', ['login_method']);
+    }
     throw UnimplementedError("sessionGetCommonSync");
   }
 
@@ -1935,6 +1992,78 @@ class RustdeskImpl {
       {required UuidValue sessionId, required int display, dynamic hint}) {
     throw UnimplementedError("sessionTakeScreenshot");
   }
+
+  Future<void> sessionTakeMcpScreenshot(
+      {required UuidValue sessionId,
+      required int display,
+      required String requestId,
+      dynamic hint}) {
+    throw UnimplementedError("sessionTakeMcpScreenshot");
+  }
+
+  Future<String?> sessionSaveMcpScreenshot(
+      {required UuidValue sessionId,
+      required String requestId,
+      required String path,
+      dynamic hint}) {
+    throw UnimplementedError("sessionSaveMcpScreenshot");
+  }
+
+  String sessionMcpConnectionId({required UuidValue sessionId, dynamic hint}) => '';
+
+  String mcpSessionId({required String connectionId, dynamic hint}) => '';
+
+  void mcpReleaseInput(
+      {required String connectionId,
+      required String grantId,
+      required bool revoke,
+      dynamic hint}) {
+    throw UnimplementedError('mcpReleaseInput');
+  }
+
+  Future<String> sessionInputMcpKey(
+          {required UuidValue sessionId,
+          required String grantId,
+          required String name,
+          required bool down,
+          required bool press,
+          required bool alt,
+          required bool ctrl,
+          required bool shift,
+          required bool command,
+          dynamic hint}) async =>
+      'Not supported';
+
+  Future<String> sessionInputMcpString(
+          {required UuidValue sessionId,
+          required String grantId,
+          required String value,
+          dynamic hint}) async =>
+      'Not supported';
+
+  Future<String> sessionSetMcpClipboard(
+          {required UuidValue sessionId,
+          required String grantId,
+          required String value,
+          dynamic hint}) async =>
+      'Not supported';
+
+  Future<String> sessionMcpRemoteAction(
+          {required UuidValue sessionId,
+          required String grantId,
+          required String action,
+          dynamic hint}) async =>
+      'Not supported';
+
+  bool sessionTrySetAgentControl(
+          {required UuidValue sessionId,
+          required String connectionId,
+          required String grantId,
+          required bool initial,
+          dynamic hint}) =>
+      false;
+
+  String sessionGetAgentControl({required UuidValue sessionId, dynamic hint}) => '';
 
   Future<void> sessionOpenTerminal(
       {required UuidValue sessionId,

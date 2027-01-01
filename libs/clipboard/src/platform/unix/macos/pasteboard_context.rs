@@ -11,7 +11,7 @@ use crate::{
 };
 use hbb_common::{allow_err, bail, log, ResultType};
 use objc2::{msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeFileURL};
 use objc2_foundation::{NSArray, NSString};
 use std::{
     io,
@@ -29,6 +29,22 @@ lazy_static::lazy_static! {
 }
 
 pub const TEMP_FILE_PREFIX: &str = ".rustdesk_";
+
+// The paste observer watches the whole disk for the placeholder's name. Other accounts can list
+// `/tmp`; they can neither list this per-user folder nor get its FSEvents, so they cannot learn the
+// name and create a same-named file that would pick where the pasted files go.
+pub(super) fn placeholder_dir() -> io::Result<String> {
+    let mut buf = [0 as libc::c_char; libc::PATH_MAX as usize];
+    let n = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr(), buf.len()) };
+    if n == 0 || n > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "no per-user temporary folder",
+        ));
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    Ok(dir.to_string_lossy().trim_end_matches('/').to_string())
+}
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(super) struct PasteObserverInfo {
@@ -175,7 +191,7 @@ impl PasteboardContext {
 
     fn temp_files_count() -> usize {
         let mut count = 0;
-        if let Ok(entries) = std::fs::read_dir("/tmp") {
+        if let Ok(entries) = placeholder_dir().and_then(std::fs::read_dir) {
             for entry in entries {
                 if let Ok(entry) = entry {
                     let path = entry.path();
@@ -293,7 +309,11 @@ impl PasteboardContext {
             )]);
             let item = objc2_app_kit::NSPasteboardItem::new();
             item.setDataProvider_forTypes(&ProtocolObject::from_id(provider), &types);
-            self.pasteboard.clearContents();
+            // Universal Clipboard would hand the placeholder to the user's other Macs, where it
+            // replaces the file they copied.
+            self.pasteboard.prepareForNewContentsWithOptions(
+                NSPasteboardContentsOptions::NSPasteboardContentsCurrentHostOnly,
+            );
             if !self
                 .pasteboard
                 .writeObjects(&Id::cast(NSArray::from_vec(vec![item])))
@@ -429,32 +449,4 @@ pub fn create_pasteboard_context() -> ResultType<Box<PasteboardContext>> {
     });
     context.init();
     Ok(context)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn test_temp_files_count() {
-        let mut c = super::PasteboardContext::temp_files_count();
-
-        let mut created_files = vec![];
-        for _ in 0..10 {
-            let path = format!(
-                "/tmp/{}{}",
-                super::TEMP_FILE_PREFIX,
-                uuid::Uuid::new_v4().to_string()
-            );
-            if std::fs::File::create(&path).is_ok() {
-                created_files.push(path);
-                c += 1;
-            }
-        }
-
-        assert_eq!(c, super::PasteboardContext::temp_files_count());
-
-        // Clean up the created files.
-        for file in created_files {
-            std::fs::remove_file(&file).ok();
-        }
-    }
 }

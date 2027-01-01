@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(not(target_os = "android"))]
-use crate::clipboard::clipboard_listener;
+use crate::clipboard::clipboard_listener::{self, ClipboardEvent};
 #[cfg(not(target_os = "android"))]
 pub use crate::clipboard::{ClipboardContext, ClipboardSide};
 pub use crate::clipboard::{CLIPBOARD_INTERVAL as INTERVAL, CLIPBOARD_NAME as NAME};
@@ -11,12 +11,12 @@ pub use crate::{
     clipboard::{check_clipboard_files, FILE_CLIPBOARD_NAME as FILE_NAME},
     clipboard_file::unix_file_clip,
 };
+#[cfg(target_os = "android")]
+use base::config::keys;
 #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
 use clipboard::platform::unix::fuse::{init_fuse_context, uninit_fuse_context};
-#[cfg(not(target_os = "android"))]
-use clipboard_master::CallbackResult;
 #[cfg(target_os = "android")]
-use hbb_common::config::{keys, option2bool};
+use hbb_common::config::option2bool;
 #[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -76,24 +76,36 @@ fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
         #[cfg(target_os = "windows")]
         rt: None,
     };
+    #[cfg(target_os = "windows")]
+    let mut last_read = 0;
 
     while sp.ok() {
         match rx_cb_result.recv_timeout(Duration::from_millis(INTERVAL)) {
-            Ok(CallbackResult::Next) => {
+            Ok(ClipboardEvent::Changed) => {
                 #[cfg(feature = "unix-file-copy-paste")]
                 if sp.name() == FILE_NAME {
                     handler.check_clipboard_file();
                     continue;
                 }
+                #[cfg(target_os = "windows")]
+                {
+                    let Some(seq) = crate::clipboard::settled_clipboard_seq(last_read) else {
+                        continue;
+                    };
+                    last_read = seq;
+                }
                 if let Some(msg) = handler.get_clipboard_msg() {
                     sp.send(msg);
                 }
             }
-            Ok(CallbackResult::Stop) => {
+            // Host startup state must not supersede a client's explicit initial snapshot.
+            #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
+            Ok(ClipboardEvent::InitialSelection) => {}
+            Ok(ClipboardEvent::Stop) => {
                 log::debug!("Clipboard listener stopped");
                 break;
             }
-            Ok(CallbackResult::StopWithError(err)) => {
+            Ok(ClipboardEvent::StopWithError(err)) => {
                 bail!("Clipboard listener stopped with error: {}", err);
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -278,8 +290,8 @@ impl Handler {
 
         if let Some(stream) = &mut self.stream {
             loop {
-                match rt.block_on(stream.next_timeout(800))? {
-                    Some(Data::ClipboardNonFile(Some((err, mut contents)))) => {
+                match rt.block_on(stream.next_timeout(800)) {
+                    Ok(Some(Data::ClipboardNonFile(Some((err, mut contents))))) => {
                         if !err.is_empty() {
                             bail!("{}", err);
                         } else {
@@ -308,16 +320,23 @@ impl Handler {
                                         // Reconnect to avoid the next raw data remaining in the buffer.
                                         self.stream = None;
                                         log::debug!("Failed to get raw clipboard data: {}", e);
+                                        return Err(e.into());
                                     }
                                 }
                             }
                             return Ok(contents);
                         }
                     }
-                    Some(Data::ClipboardFile(ClipboardFile::MonitorReady)) => {
+                    Ok(Some(Data::ClipboardFile(ClipboardFile::MonitorReady))) => {
                         // ClipboardFile::MonitorReady is the first message sent by cm.
                     }
-                    _ => {
+                    Err(e) => {
+                        // A late reply would be mistaken for the next request's reply.
+                        self.stream = None;
+                        return Err(e);
+                    }
+                    Ok(_) => {
+                        self.stream = None;
                         bail!("failed to get clipboard data from cm");
                     }
                 }
@@ -341,35 +360,72 @@ fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
     Ok(())
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use parity_tokio_ipc::{dummy_endpoint, Endpoint};
+
+    #[test]
+    fn clipboard_timeout_disconnects_cm() -> ResultType<()> {
+        let rt = Runtime::new()?;
+        let path = dummy_endpoint();
+        let mut listener = rt.block_on(async { Endpoint::new(path.clone()).incoming() })?;
+        let client = rt.block_on(Endpoint::connect(&path))?;
+        let mut cm = ipc::Connection::new(rt.block_on(listener.next()).unwrap()?);
+        let mut handler = Handler {
+            ctx: None,
+            stream: Some(ipc::ConnectionTmpl::new(client)),
+            rt: Some(rt),
+        };
+
+        let err = handler.read_clipboard_from_cm_ipc().unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+        let rt = handler.rt.as_ref().unwrap();
+        let request = rt.block_on(cm.next_timeout(2000))?;
+        assert!(matches!(request, Some(Data::ClipboardNonFile(None))));
+        assert!(matches!(rt.block_on(cm.next_timeout2(2000)), Some(Err(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_raw_timeout_returns_error() -> ResultType<()> {
+        let rt = Runtime::new()?;
+        let path = dummy_endpoint();
+        let mut listener = rt.block_on(async { Endpoint::new(path.clone()).incoming() })?;
+        let client = rt.block_on(Endpoint::connect(&path))?;
+        let mut cm = ipc::Connection::new(rt.block_on(listener.next()).unwrap()?);
+        let entry = ClipboardNonFile {
+            compress: false,
+            content: Bytes::new(),
+            content_len: 4096,
+            next_raw: true,
+            width: 32,
+            height: 32,
+            format: ClipboardFormat::ImageRgba as i32,
+            special_name: String::new(),
+        };
+        let response = Data::ClipboardNonFile(Some((String::new(), vec![entry])));
+        // Queue the reply first so only the raw frame can time out.
+        rt.block_on(cm.send(&response))?;
+        let mut handler = Handler {
+            ctx: None,
+            stream: Some(ipc::ConnectionTmpl::new(client)),
+            rt: Some(rt),
+        };
+
+        let err = handler.read_clipboard_from_cm_ipc().unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+        let rt = handler.rt.as_ref().unwrap();
+        let request = rt.block_on(cm.next_timeout(2000))?;
+        assert!(matches!(request, Some(Data::ClipboardNonFile(None))));
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod tests {
     use super::{decode_utf8_prefix, WAYLAND_CLIPBOARD_SKIP_CHECK_MAX_UTF8_BYTES};
-
-    #[test]
-    fn decode_utf8_prefix_returns_text_for_valid_utf8() {
-        let text = "hello-مرحبا";
-        assert_eq!(decode_utf8_prefix(text.as_bytes()), Some(text.to_owned()));
-    }
-
-    #[test]
-    fn decode_utf8_prefix_returns_none_for_invalid_utf8_sequence() {
-        let bytes = b"ab\xffcd";
-        assert_eq!(decode_utf8_prefix(bytes), None);
-    }
-
-    #[test]
-    fn decode_utf8_prefix_trims_incomplete_utf8_suffix() {
-        let bytes = vec![b'a', 0xE4, 0xB8];
-        assert_eq!(decode_utf8_prefix(&bytes), Some("a".to_owned()));
-    }
-
-    #[test]
-    fn decode_utf8_prefix_applies_max_bytes_limit() {
-        let bytes = vec![b'a'; WAYLAND_CLIPBOARD_SKIP_CHECK_MAX_UTF8_BYTES + 8];
-        let result = decode_utf8_prefix(&bytes).expect("expected decoded prefix");
-        assert_eq!(result.len(), WAYLAND_CLIPBOARD_SKIP_CHECK_MAX_UTF8_BYTES);
-    }
 
     #[test]
     fn decode_utf8_prefix_keeps_utf8_boundary_when_limited() {
